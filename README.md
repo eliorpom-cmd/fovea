@@ -200,7 +200,7 @@ xcodebuild -project Fovea.xcodeproj -scheme Fovea -configuration Release build
 xcodebuild -project Fovea.xcodeproj -scheme Fovea -destination 'platform=macOS' test
 ```
 
-248 tests, including the performance budgets, which **fail** if they're
+311 tests, including the performance budgets, which **fail** if they're
 exceeded: 8 ms per keystroke at 10,000 words, 16 ms at 100,000, 500 ms to first
 display. They run in Debug, the least favorable configuration.
 

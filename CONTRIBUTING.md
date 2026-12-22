@@ -79,7 +79,7 @@ Full details, including the troubleshooting list, in
 xcodebuild -project Fovea.xcodeproj -scheme Fovea -destination 'platform=macOS' test
 ```
 
-All 224 must pass. The performance tests are budgets that **fail** when
+All 311 must pass. The performance tests are budgets that **fail** when
 exceeded; they run in Debug, deliberately, because that is the least
 favourable configuration.
 

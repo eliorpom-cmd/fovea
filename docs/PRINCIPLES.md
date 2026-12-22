@@ -118,7 +118,7 @@ test that guards it.
 | ` ```lang ` … ` ``` ` | Mono block, `fill/quaternary` background, highlighting (§4.3) | Fences and language revealed |
 | `\| a \| b \|` (GFM) | Grid (§2.6) | Aligned source |
 | `[^1]` and its definition | Clickable superscript, jumps to the definition | Source revealed |
-| YAML front matter | Folded to one "Metadata (n fields)" line | Unfolded in mono, `---` revealed |
+| YAML front matter | Shown in mono, `---` hidden | `---` revealed |
 | Raw inline HTML | **Shown as-is**, muted mono. Never interpreted, never swallowed | idem |
 
 Revealing `## ` pushes the heading text two characters to the right. The
@@ -138,7 +138,8 @@ never written: §3.1 forbids adding the character it would take.
 A WYSIWYG is judged as much by what it does while you type as by what it
 shows. Type the markers and they fold away as soon as the caret leaves.
 
-`⏎` continues a list and exits it on an empty item. `⇥`/`⇧⇥` change the
+`⏎` continues a list or a quote and exits it on an empty line; in a list that
+counts, the items below take the next number. `⇥`/`⇧⇥` change the
 level. `⌘B`/`⌘I`/`⌘⇧X`/`⌘⇧K` wrap the selection, or unwrap it when it is
 already formatted. `⌘⌃0..3` change the heading level. `⌘K` inserts a link
 from the pasteboard. `(` closes itself and `⇥` steps out of the pair.
@@ -153,7 +154,8 @@ rich text pasted from a browser into markdown, `⌘⇧V` pastes plain.
 ### 2.6 Non-text blocks
 
 **Images** render inline, bounded to the column width. A missing one gets an
-outlined frame carrying the path rather than a gap. An animated GIF shows its
+outlined frame carrying the path rather than a gap. One on the network is a
+link with its description: the app never fetches anything. An animated GIF shows its
 first frame only, with an indicator: animation in an editor is a permanent
 CPU cost for nothing.
 
@@ -166,7 +168,9 @@ are. An editable grid shipped once and was removed: it needed a second
 editing model, a second undo path and a second selection model, for a
 construct the source handles in one keystroke. A table the parser refuses is
 shown in the fixed-pitch font so its columns still line up — never a guess at
-the intent.
+the intent. A table wider than the text column has its cells wrapped, drawn in
+place of its source: the pipes of a long row, folded by the window, are
+readable by nobody.
 
 ---
 
