@@ -80,6 +80,9 @@ enum Accessibility {
         case .frontMatter: "Metadata"
         case .footnoteReference(let identifier): "Footnote \(identifier)"
         case .footnoteDefinition(let identifier): "Footnote text \(identifier)"
+        case .htmlBlock, .inlineHTML: "HTML"
+        case .linkDefinition: "Link definition"
+        case .escape: nil
         }
     }
 }

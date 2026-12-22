@@ -17,10 +17,11 @@ final class EditorController: NSObject {
     /// Rebuilt on every parse, consulted on every caret move.
     private var spanIndex = SpanIndex([])
 
-    /// The last edit reported by `NSTextStorage`, so the typing cycle knows which
-    /// block to re-parse.
-    private var lastEditedRange: NSRange?
-    private var lastChangeInLength = 0
+    /// What `NSTextStorage` reported since the last parse, so the typing cycle
+    /// knows which block to re-parse. See `PendingEdit`.
+    private var pendingEdit: PendingEdit?
+    /// The `[ref]: https://…` lines, which a fragment is parsed with.
+    private var linkDefinitions = ""
 
     var typography: EditorTypography {
         didSet {
@@ -152,12 +153,11 @@ final class EditorController: NSObject {
         // The initial replacement is not a user edit: it must neither mark the
         // document dirty nor enter the undo stack.
         textView.undoManager?.removeAllActions()
-        lastEditedRange = nil
-        lastChangeInLength = 0
+        pendingEdit = nil
+        latchedLineStart = nil
 
         guard storage.length > Self.firstPaintLength else {
-            reparse()
-            rerenderEverything()
+            rebuild()
             applyColumnLayout()
             return
         }
@@ -179,10 +179,16 @@ final class EditorController: NSObject {
         applyColumnLayout()
 
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            reparse()
-            rerenderEverything()
+            self?.rebuild()
         }
+    }
+
+    /// Parses and renders the whole document.
+    func rebuild() {
+        // Whatever was typed meanwhile is in the text this reads.
+        pendingEdit = nil
+        reparse()
+        rerenderEverything()
     }
 
     // MARK: - Parsing and rendering
@@ -191,6 +197,10 @@ final class EditorController: NSObject {
         spans = MarkdownParser.parse(textView.string).spans
             .sorted { $0.range.location < $1.range.location }
         spanIndex = SpanIndex(spans)
+        let text = textView.string as NSString
+        linkDefinitions = spans.filter { $0.kind == .linkDefinition }
+            .map { text.substring(with: $0.range) }
+            .joined(separator: "\n")
     }
 
     /// Re-parses **only the touched block**, and falls back to the whole document
@@ -204,23 +214,74 @@ final class EditorController: NSObject {
         let inserted = editedRange.length > 0 && editedRange.upperBound <= storage.length
             ? storage.mutableString.substring(with: editedRange)
             : ""
-        let codeBlocks = spans.compactMap { span -> NSRange? in
-            if case .codeBlock = span.kind { return span.range } else { return nil }
+        // The known blocks are positioned in the text from before the edit.
+        func moved(_ range: NSRange) -> NSRange {
+            IncrementalParse.shift(range, editedRange: editedRange, delta: delta)
+        }
+        var literal: [NSRange] = []
+        var extents: [NSRange] = []
+        var definitions: [NSRange] = []
+        for span in spans {
+            switch span.kind {
+            case .codeBlock, .htmlBlock, .frontMatter: literal.append(moved(span.range))
+            case .listItem, .taskItem, .blockQuote, .table: extents.append(moved(span.layoutRange))
+            case .linkDefinition: definitions.append(moved(span.range))
+            default: break
+            }
         }
 
         guard let scope = IncrementalParse.scope(in: storage.mutableString,
                                                  editedRange: editedRange,
                                                  inserted: inserted,
-                                                 existingCodeBlocks: codeBlocks) else {
+                                                 literalBlocks: literal,
+                                                 extents: extents),
+              // A definition gives their address to links anywhere in the
+              // document: writing or erasing one concerns them all.
+              !definitions.contains(where: { Self.touches($0, editedRange) }) else {
             reparse()
             return whole
         }
 
         let fragment = storage.mutableString.substring(with: scope)
-        let fresh = MarkdownParser.parse(fragment, offsetBy: scope.location)
+        let fresh = MarkdownParser.parse(fragment, offsetBy: scope.location, definitions: linkDefinitions)
+        guard !changesWhatFollows(fresh, in: scope, of: storage, known: literal) else {
+            reparse()
+            return whole
+        }
         spans = MarkdownParser.splice(spans, replacing: scope, with: fresh, delta: delta)
         spanIndex = SpanIndex(spans)
         return scope
+    }
+
+    /// Can what was just parsed not be cut from the rest of the document?
+    ///
+    /// Three constructs reach past any blank line: an unclosed fence, a raw
+    /// HTML block — a comment runs to its `-->` wherever that is — and the
+    /// metadata at the top of the file. Plus a link definition, whose links
+    /// can be anywhere.
+    private func changesWhatFollows(_ fresh: [SyntaxSpan], in scope: NSRange, of storage: NSTextStorage,
+                                    known: [NSRange]) -> Bool {
+        let reachesTheEnd = scope.upperBound >= storage.length
+        if scope.location == 0, storage.mutableString.hasPrefix("---") { return true }
+        return fresh.contains { span in
+            switch span.kind {
+            case .linkDefinition:
+                return !linkDefinitions.contains(storage.mutableString.substring(with: span.range))
+            case .codeBlock, .htmlBlock:
+                // The block next door, which the edit left as it was.
+                if known.contains(span.range) { return false }
+                // A closing fence ends it whatever comes next.
+                if case .codeBlock = span.kind, span.markers.count > 1,
+                   span.markers.last?.upperBound == span.range.upperBound { return false }
+                guard !reachesTheEnd, span.range.upperBound < scope.upperBound else { return !reachesTheEnd }
+                let after = NSRange(location: span.range.upperBound, length: scope.upperBound - span.range.upperBound)
+                return storage.mutableString.rangeOfCharacter(
+                    from: CharacterSet.whitespacesAndNewlines.inverted, options: [], range: after)
+                    .location == NSNotFound
+            default:
+                return false
+            }
+        }
     }
 
     /// The width **actually** offered to the text: the container's width, which
@@ -251,15 +312,47 @@ final class EditorController: NSObject {
     /// to keep the old width's geometry until the next keystroke that touched it.
     private func rerenderTables() {
         guard !isSourceMode, let storage = textView.textStorage, !spans.isEmpty else { return }
-        let renderer = MarkdownRenderer(typography: typography, availableWidth: renderedColumnWidth)
-        let tables = spans.enumerated().filter { renderer.isTable($0.element) }
-        guard !tables.isEmpty else { return }
+        // An image is bounded to the column too: its reserved height follows.
+        let text = storage.mutableString
+        let blocks = spans.filter { span in
+            switch span.kind {
+            case .table: true
+            case .image: MarkdownRenderer.isBlockImage(span, in: text)
+            default: false
+            }
+        }
+        guard !blocks.isEmpty else { return }
 
         storage.beginEditing()
-        for (index, span) in tables {
-            renderer.applyTable(storage, span: span, revealed: revealed.contains(index))
-        }
+        for span in blocks { renderBlock(span, in: storage) }
         storage.endEditing()
+        rebuildDecorations(storage)
+    }
+
+    /// Renders one block again from nothing, whole lines included.
+    private func renderBlock(_ span: SyntaxSpan, in storage: NSTextStorage) {
+        applyRenderer(to: storage, in: storage.mutableString.lineRange(for: span.range))
+    }
+
+    private func applyRenderer(to storage: NSTextStorage, in range: NSRange) {
+        // Only the constructs that touch the range are re-passed; the range is
+        // that of the edited block, not of the document.
+        //
+        // "Touch", boundaries included, rather than "intersect": an edit range
+        // can be **empty** — deleting the document's last character leaves
+        // one — and an empty intersection would then discard every construct.
+        let touching = spans.enumerated().filter { Self.touches($0.element.layoutRange, range) }
+        renderer.render(storage,
+                        spans: touching.map(\.element),
+                        revealed: Set(touching.indices.filter { revealed.contains(touching[$0].offset) }),
+                        in: range)
+    }
+
+    private var renderer: MarkdownRenderer {
+        MarkdownRenderer(typography: typography, documentURL: documentURL, availableWidth: renderedColumnWidth)
+    }
+
+    private func rebuildDecorations(_ storage: NSTextStorage) {
         textView.decorations = EditorDecoration.build(from: spans, in: storage,
                                                       typography: typography,
                                                       availableWidth: renderedColumnWidth,
@@ -284,29 +377,10 @@ final class EditorController: NSObject {
             return
         }
         revealed = currentRevealedIndices()
-        let renderer = MarkdownRenderer(typography: typography,
-                                        documentURL: documentURL,
-                                        availableWidth: renderedColumnWidth)
-        // Only the constructs that touch the range are re-passed; the range is
-        // that of the edited block, not of the document.
-        //
-        // "Touch", boundaries included, rather than "intersect": an edit range
-        // can be **empty** — deleting the document's last character leaves
-        // one — and an empty intersection would then discard every construct.
-        // The fallback that used to fix this case re-passed **all** of them,
-        // whole document included: the worst possible moment to do it, since a
-        // keystroke is what calls it.
-        let touching = spans.enumerated().filter { Self.touches($0.element.range, range) }
-        renderer.render(storage,
-                        spans: touching.map(\.element),
-                        revealed: Set(touching.indices.filter { revealed.contains(touching[$0].offset) }),
-                        in: range)
+        applyRenderer(to: storage, in: range)
         textView.typography = typography
         textView.documentURL = documentURL
-        textView.decorations = EditorDecoration.build(from: spans, in: storage,
-                                                      typography: typography,
-                                                      availableWidth: renderedColumnWidth,
-                                                      revealed: revealed)
+        rebuildDecorations(storage)
     }
 
     /// Do the two ranges touch, boundaries included? An empty range touches
@@ -336,44 +410,55 @@ final class EditorController: NSObject {
     /// one that must stay under a millisecond regardless of document size.
     private func updateReveal() {
         guard !isSourceMode, let storage = textView.textStorage else { return }
+        // The text has changed and the constructs haven't followed yet: the
+        // selection moves before `textDidChange` is sent. Hiding markers at
+        // positions from before the edit would hide words.
+        guard pendingEdit == nil else { return }
         let next = currentRevealedIndices()
         guard next != revealed else { return }
 
         let changed = next.symmetricDifference(revealed)
         revealed = next
-
-        storage.beginEditing()
-        let renderer = MarkdownRenderer(typography: typography, availableWidth: renderedColumnWidth)
-        for index in changed where index < spans.count {
-            renderer.applyMarkers(storage, span: spans[index], revealed: next.contains(index))
-        }
-
-        // A table whose cell just revealed its `**` has changed width: its
-        // columns must be repositioned, or every column to the right shifts by
-        // the width of the markers that reappeared. Only the tables actually
-        // affected are repositioned — there are rarely more than one.
-        let touched = changed.compactMap { $0 < spans.count ? spans[$0].range : nil }
-        var rebuiltDecorations = changed.contains {
-            $0 < spans.count && EditorDecoration.hasRevealDependentMark(spans[$0].kind)
-        }
-        for (index, span) in spans.enumerated() where renderer.isTable(span) {
-            guard changed.contains(index)
-                    || touched.contains(where: { NSIntersectionRange($0, span.range).length > 0 })
-            else { continue }
-            renderer.applyTable(storage, span: span, revealed: next.contains(index))
-            rebuiltDecorations = true
-        }
-        storage.endEditing()
+        applyReveal(of: changed, in: storage)
 
         // The drawn marks follow the reveal state: the bullet, the checkbox,
         // the rule and the table borders disappear when their source reappears
         // under the caret. The layer is only rebuilt when one of them is
         // affected — this path runs on every arrow key.
-        if rebuiltDecorations {
-            textView.decorations = EditorDecoration.build(from: spans, in: storage,
-                                                          typography: typography,
-                                                          availableWidth: renderedColumnWidth,
-                                                          revealed: next)
+        let needsDecorations = changed.contains {
+            $0 < spans.count && EditorDecoration.hasRevealDependentMark(spans[$0].kind)
+        }
+        if needsDecorations || changed.contains(where: { $0 < spans.count && isInsideATable(spans[$0]) }) {
+            rebuildDecorations(storage)
+        }
+    }
+
+    /// Shows or hides the markers of these constructs, per `revealed`.
+    private func applyReveal(of changed: Set<Int>, in storage: NSTextStorage) {
+        let constructs = changed.filter { $0 < spans.count }.sorted()
+        guard !constructs.isEmpty else { return }
+        storage.beginEditing()
+        defer { storage.endEditing() }
+
+        // A table goes from a grid to its source and back: its fonts, its
+        // cells and its markers all change, and it is rendered again whole.
+        // So is the one a revealed construct sits in, whose columns just
+        // changed width.
+        let tables = spans.filter { span in
+            guard case .table = span.kind else { return false }
+            return constructs.contains { NSIntersectionRange(spans[$0].range, span.range).length > 0 }
+        }
+        let renderer = self.renderer
+        for index in constructs where !tables.contains(where: { NSIntersectionRange($0.range, spans[index].range).length > 0 }) {
+            renderer.applyMarkers(storage, span: spans[index], revealed: revealed.contains(index))
+        }
+        for table in tables { renderBlock(table, in: storage) }
+    }
+
+    private func isInsideATable(_ span: SyntaxSpan) -> Bool {
+        spans.contains { other in
+            guard case .table = other.kind else { return false }
+            return NSIntersectionRange(other.range, span.range).length > 0
         }
     }
 
@@ -839,15 +924,44 @@ final class EditorController: NSObject {
     // MARK: - Reactions
 
     private func handleTextChange() {
-        let edited = lastEditedRange ?? NSRange(location: 0, length: textView.textStorage?.length ?? 0)
-        let delta = lastChangeInLength
-        lastEditedRange = nil
-        lastChangeInLength = 0
+        let length = textView.textStorage?.length ?? 0
+        let edit = pendingEdit ?? PendingEdit(range: NSRange(location: 0, length: length), delta: 0)
+        pendingEdit = nil
 
-        let scope = reparseIncrementally(editedRange: edited, delta: delta)
+        // What was revealed, in the text from after the edit.
+        let wasRevealed = revealed.filter { $0 < spans.count }.map { index in
+            let span = spans[index]
+            let range = IncrementalParse.shift(span.range, editedRange: edit.range, delta: edit.delta)
+            return span.shifted(by: range.location - span.range.location)
+        }
+        let scope = reparseIncrementally(editedRange: edit.range, delta: edit.delta)
         render(in: scope)
+        settleReveal(from: wasRevealed, outside: scope)
         // Only now: the parse finally matches the buffer.
         onTextChanged?()
+    }
+
+    /// The edited block has just been rendered with the right markers. The
+    /// rest of the document hasn't: an undo, or a checkbox ticked far from the
+    /// caret, moves the caret and the edit in two different places, and a
+    /// heading left that way kept its `##` on screen for good.
+    private func settleReveal(from previous: [SyntaxSpan], outside scope: NSRange) {
+        guard !isSourceMode, let storage = textView.textStorage else { return }
+        var changed = Set<Int>()
+        for index in revealed where !NSLocationInRange(spans[index].range.location, scope) {
+            if !previous.contains(where: { $0.range == spans[index].range && $0.kind == spans[index].kind }) {
+                changed.insert(index)
+            }
+        }
+        for old in previous where !NSLocationInRange(old.range.location, scope) {
+            if let index = spans.firstIndex(where: { $0.range == old.range && $0.kind == old.kind }),
+               !revealed.contains(index) {
+                changed.insert(index)
+            }
+        }
+        guard !changed.isEmpty else { return }
+        applyReveal(of: changed, in: storage)
+        rebuildDecorations(storage)
     }
 
     @objc private func appearanceChanged() {
@@ -912,8 +1026,25 @@ extension EditorController: NSTextStorageDelegate {
                                  changeInLength delta: Int) {
         guard editedMask.contains(.editedCharacters) else { return }
         MainActor.assumeIsolated {
-            lastEditedRange = editedRange
-            lastChangeInLength = delta
+            let edit = PendingEdit(range: editedRange, delta: delta)
+            pendingEdit = pendingEdit?.followed(by: edit) ?? edit
         }
+    }
+}
+
+/// The part of the text modified since the last parse.
+///
+/// One `textDidChange` can follow **several** edits: "Replace All" makes one
+/// per match, an undo replays a whole group. Only the last used to be kept —
+/// the constructs of all the others stayed where they were before, and bold
+/// or bullets landed on the wrong words until the next full parse.
+struct PendingEdit: Equatable {
+    /// In the text as it stands after the edit.
+    var range: NSRange
+    var delta: Int
+
+    func followed(by next: PendingEdit) -> PendingEdit {
+        let before = IncrementalParse.shift(range, editedRange: next.range, delta: next.delta)
+        return PendingEdit(range: NSUnionRange(before, next.range), delta: delta + next.delta)
     }
 }

@@ -123,8 +123,7 @@ final class AccessibilityTests: XCTestCase {
 
     func testATableStaysReadableAtTheLargestSize() throws {
         // At 32 points, a three-column grid no longer fits in 68
-        // characters: it must fall back to source mode, not fold up
-        // crooked.
+        // characters: its cells wrap, and the rules follow them.
         let typography = EditorTypography(bodyFontName: nil, monoFontName: nil,
                                           bodySize: 32, lineHeightMultiple: 1.5,
                                           columnWidthInCharacters: 68)
@@ -136,12 +135,12 @@ final class AccessibilityTests: XCTestCase {
         // rendering and decorations read the same geometry, `TableLayout`.
         let storage = NSTextStorage(string: source)
         let renderer = MarkdownRenderer(typography: typography)
-        XCTAssertEqual(renderer.gridLayout(for: table, in: storage) != nil,
-                       EditorDecoration.build(from: [SyntaxSpan(kind: .table(table),
-                                                                range: NSRange(location: 0, length: utf16.count),
-                                                                markers: table.markerRanges,
-                                                                content: NSRange(location: 0, length: utf16.count))],
-                                              in: storage,
+        let span = SyntaxSpan(kind: .table(table),
+                              range: NSRange(location: 0, length: utf16.count),
+                              markers: table.markerRanges,
+                              content: NSRange(location: 0, length: utf16.count))
+        XCTAssertEqual(renderer.grid(for: table, span: span, in: storage) != nil,
+                       EditorDecoration.build(from: [span], in: storage,
                                               typography: typography).isEmpty == false)
     }
 

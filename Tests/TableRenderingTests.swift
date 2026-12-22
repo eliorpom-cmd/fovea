@@ -173,16 +173,15 @@ final class TableRenderingTests: XCTestCase {
         }
     }
 
-    /// Stretching must not rescue a table that's too wide: that one stays in
-    /// source form, and the test is done on its **natural** width.
+    /// Stretching must not rescue a table that's too wide: that one has its
+    /// cells wrapped, and the test is done on its **natural** width.
     func testAnOversizedTableIsStillRefusedBeforeStretching() throws {
         let source = """
         | A column with an endless title | A second one just as long | A third one to finish | And a fourth |
         |---|---|---|---|
         | a | b | c | d |
         """
-        let view = try render(source)
-        let storage = try XCTUnwrap(view.textStorage)
+        let storage = NSTextStorage(string: source, attributes: [.font: EditorTypography.default.body])
         let table = try XCTUnwrap(firstTable(in: source))
         XCTAssertNil(TableLayout.measure(table, in: storage,
                                          typography: .default,
@@ -283,7 +282,7 @@ final class TableRenderingTests: XCTestCase {
 
     /// **A table that draws no grid is shown in the fixed-pitch font.**
     ///
-    /// Whether cmark refused it or it was too wide for the column, the source
+    /// When cmark refuses it, the source
     /// is what ends up on screen — and in the body font the pipes do not line
     /// up under each other, so the one thing worth seeing in a broken table,
     /// which cell went wrong, is the hardest thing to see. Monospaced is what
@@ -296,8 +295,6 @@ final class TableRenderingTests: XCTestCase {
         let asSource = [
             lead + "| a | b |\n|---|--x--|\n| 1 | 2 |",                       // cmark sees no table
             lead + "| a | b |\n| 1 | 2 |",                                     // no delimiter row
-            lead + "| " + String(repeating: "wide content here ", count: 12)
-                 + " | b |\n|---|---|\n| 1 | 2 |",                            // too wide for the column
         ]
         for source in asSource {
             let storage = try XCTUnwrap(render(source, caret: 0).textStorage)
@@ -330,16 +327,19 @@ final class TableRenderingTests: XCTestCase {
         }
     }
 
-    func testATableTooWideForTheColumnStaysInSource() throws {
-        // A grid wider than the column would wrap row by row and become
-        // unreadable. The readable source is better.
-        let wide = String(repeating: "x", count: 60)
+    /// A table wider than the column used to fall back to its source: pipes,
+    /// dashes and lines cut anywhere. Its cells wrap instead.
+    func testATableTooWideForTheColumnWrapsItsCells() throws {
+        let wide = String(repeating: "wide words ", count: 12)
         let source = "| \(wide) | \(wide) |\n|---|---|\n| a | b |"
         let view = try render(source)
         let storage = try XCTUnwrap(view.textStorage)
 
-        XCTAssertFalse(MarkerMask.isMasked(storage, at: 0))
-        XCTAssertNotNil(storage.attribute(.foveaRevealed, at: 0, effectiveRange: nil))
+        XCTAssertTrue(MarkerMask.isMasked(storage, at: 0))
+        let rows = EditorDecoration.build(from: MarkdownParser.parse(source).spans, in: storage,
+                                          typography: .default).filter { if case .tableRow = $0.kind { true } else { false } }
+        XCTAssertEqual(rows.count, 2, "The header and the row are both drawn")
+        XCTAssertEqual(view.string, source)
     }
 
     // MARK: - The buffer is never touched (§3.1)

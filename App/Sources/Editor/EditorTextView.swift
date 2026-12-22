@@ -558,6 +558,13 @@ final class EditorTextView: NSTextView {
             super.mouseDown(with: event)
             return
         }
+        // The cells of a wrapped table are drawn: the text under them says
+        // nothing about where the click fell.
+        if let link = DecorationPainter(typography: typography, documentURL: documentURL)
+            .link(at: point, among: decorations, in: self) {
+            LinkOpening.follow(link)
+            return
+        }
         let index = characterIndexForInsertion(at: point)
         if let storage = textStorage, index < storage.length,
            let link = storage.attribute(.link, at: index, effectiveRange: nil) as? URL {

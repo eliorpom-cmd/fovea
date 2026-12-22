@@ -15,6 +15,9 @@ extension NSAttributedString.Key {
     /// Marks a range as a **revealed markdown marker**: it belongs to the
     /// construct the caret is currently touching (§2.2).
     static let foveaRevealed = NSAttributedString.Key("foveaRevealed")
+
+    /// Marks the rows of a table whose cells are drawn: see `WrappedTable`.
+    static let foveaWrapped = NSAttributedString.Key("foveaWrapped")
 }
 
 /// The mechanism that makes markers disappear.

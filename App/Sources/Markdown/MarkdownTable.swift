@@ -41,6 +41,8 @@ struct MarkdownTable: Equatable, Sendable {
         /// True if the row opens with a `|`, which then serves as the left
         /// border.
         var hasLeadingPipe: Bool
+        /// The blanks in front of a border `|`, hidden with it.
+        var lead = NSRange(location: 0, length: 0)
     }
 
     /// The `|---|:--:|` row. It carries no content: entirely hidden when
@@ -81,6 +83,7 @@ struct MarkdownTable: Equatable, Sendable {
     var markerRanges: [NSRange] {
         var result: [NSRange] = [delimiter]
         for row in rows {
+            result.append(row.lead)
             result.append(contentsOf: row.pipes)
             for cell in row.cells {
                 result.append(contentsOf: cell.padding)
@@ -100,6 +103,7 @@ struct MarkdownTable: Equatable, Sendable {
         copy.rows = rows.map { row in
             var moved = row
             moved.line = move(row.line)
+            moved.lead = move(row.lead)
             moved.pipes = row.pipes.map(move)
             moved.cells = row.cells.map { cell in
                 var movedCell = cell
@@ -114,13 +118,16 @@ struct MarkdownTable: Equatable, Sendable {
 
     // MARK: - Scanning
 
-    /// Reads a table inside `range`, or returns `nil` if it is not one.
+    /// Reads a table made of these lines, or returns `nil` if it is not one.
+    ///
+    /// The lines come without what the blocks around the table put in front
+    /// of them: a `> ` read as part of the row became a first cell, and no
+    /// table inside a quote was ever drawn.
     ///
     /// Returning `nil` is not a failure: it is the §6 behaviour for a
     /// malformed table. No grid is drawn, the source stays displayed as is,
     /// and intent is never guessed at.
-    static func scan(utf16: [UInt16], in range: NSRange) -> MarkdownTable? {
-        let lines = lineRanges(utf16: utf16, in: range)
+    static func scan(utf16: [UInt16], lines: [NSRange]) -> MarkdownTable? {
         guard lines.count >= 2 else { return nil }
 
         let parsed = lines.map { row(utf16: utf16, line: $0) }
@@ -158,8 +165,10 @@ struct MarkdownTable: Equatable, Sendable {
         // A border `|` does not open a cell: the segment preceding it,
         // empty or blank, is not one. Same on the right.
         var hasLeadingPipe = false
+        var lead = NSRange(location: line.location, length: 0)
         if !pipes.isEmpty, let first = segments.first, isBlank(utf16: utf16, in: first) {
             hasLeadingPipe = true
+            lead = first
             segments.removeFirst()
         }
         if !pipes.isEmpty, let last = segments.last, isBlank(utf16: utf16, in: last), segments.count > 1 {
@@ -167,7 +176,7 @@ struct MarkdownTable: Equatable, Sendable {
         }
 
         let cells = segments.map { cell(utf16: utf16, in: $0) }
-        return Row(line: line, pipes: pipes, cells: cells, hasLeadingPipe: hasLeadingPipe)
+        return Row(line: line, pipes: pipes, cells: cells, hasLeadingPipe: hasLeadingPipe, lead: lead)
     }
 
     private static func cell(utf16: [UInt16], in segment: NSRange) -> Cell {
@@ -228,25 +237,6 @@ struct MarkdownTable: Equatable, Sendable {
     }
 
     // MARK: - Tools
-
-    /// The lines of a range, terminator excluded.
-    private static func lineRanges(utf16: [UInt16], in range: NSRange) -> [NSRange] {
-        let newline = UInt16(10)
-        var result: [NSRange] = []
-        var start = range.location
-        var offset = range.location
-        while offset < min(range.upperBound, utf16.count) {
-            if utf16[offset] == newline {
-                result.append(NSRange(location: start, length: offset - start))
-                start = offset + 1
-            }
-            offset += 1
-        }
-        if start < min(range.upperBound, utf16.count) {
-            result.append(NSRange(location: start, length: min(range.upperBound, utf16.count) - start))
-        }
-        return result
-    }
 
     /// A `|` preceded by an **odd** number of backslashes is escaped.
     private static func isEscaped(utf16: [UInt16], at location: Int, from start: Int) -> Bool {

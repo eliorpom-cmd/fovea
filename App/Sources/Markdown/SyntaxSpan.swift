@@ -19,6 +19,15 @@ struct SyntaxSpan: Equatable, Sendable {
         case link(destination: String)
         case image(source: String, alt: String)
         case footnoteReference(identifier: String)
+        /// A backslash that makes the next character literal, or that ends a
+        /// line on a hard break: `\\*`, `\\_`. The backslash is the marker, the
+        /// character is the content.
+        case escape
+        /// Raw HTML inside a line. No marker: it is shown as it is (§6).
+        case inlineHTML
+        /// `[ref]: https://…`. No marker either: it is the only place where
+        /// the address can be read.
+        case linkDefinition
 
         // Line-scoped — revealed as soon as the caret is on the line (§2.2).
         case heading(level: Int)
@@ -37,17 +46,20 @@ struct SyntaxSpan: Equatable, Sendable {
         /// that point would cost a scan per keystroke. `nil` when the block
         /// is not a readable grid — see §6, malformed table.
         case table(MarkdownTable?)
+        /// A block of raw HTML, shown as it is.
+        case htmlBlock
 
         /// The reveal scope, as defined by the table in §2.2.
         var revealScope: RevealScope {
             switch self {
             case .strong, .emphasis, .inlineCode, .strikethrough,
-                 .link, .image, .footnoteReference:
+                 .link, .image, .footnoteReference,
+                 .escape, .inlineHTML, .linkDefinition:
                 return .innermostInline
             case .heading, .blockQuote, .listItem, .taskItem, .thematicBreak,
                  .footnoteDefinition:
                 return .wholeLine
-            case .codeBlock, .frontMatter, .table:
+            case .codeBlock, .frontMatter, .table, .htmlBlock:
                 return .wholeBlock
             }
         }
@@ -85,10 +97,16 @@ struct SyntaxSpan: Equatable, Sendable {
     /// this avoids recomputing it on every selection change.
     var depth: Int
 
-    /// Blockquotes around a list item. Its bullet and text move right by one
-    /// quote indent per level, so they land inside the quote instead of on
-    /// its bar. Always 0 for anything that isn't a list item.
+    /// List items and blockquotes this construct sits in, **itself included**
+    /// when it is one of them. Between them they give its indent: see
+    /// `EditorTypography.indent(for:)`.
+    var listLevel = 0
     var quoteLevel = 0
+
+    /// For a list item or a blockquote: the source indentation of the lines it
+    /// contains. It is syntax — it says which block a line belongs to — so it
+    /// is hidden, and the drawn indent takes its place.
+    var indents: [NSRange] = []
 
     /// The range of the whole block, when `range` had to be narrowed.
     ///
@@ -102,23 +120,15 @@ struct SyntaxSpan: Equatable, Sendable {
     /// everything else.
     var blockRange: NSRange?
 
-    /// Nesting level of a list item, starting at 0.
-    ///
-    /// The AST alternates list and item: `Document > List > Item > List >
-    /// Item`. A top-level item is therefore at depth 2, a nested item at
-    /// depth 4 — hence the division by two.
-    static func listLevel(forDepth depth: Int) -> Int {
-        max(0, (depth - 2) / 2)
-    }
-
     init(kind: Kind, range: NSRange, markers: [NSRange], content: NSRange, depth: Int = 0,
-         blockRange: NSRange? = nil, quoteLevel: Int = 0) {
+         blockRange: NSRange? = nil, listLevel: Int = 0, quoteLevel: Int = 0) {
         self.kind = kind
         self.range = range
         self.markers = markers
         self.content = content
         self.depth = depth
         self.blockRange = blockRange
+        self.listLevel = listLevel
         self.quoteLevel = quoteLevel
     }
 
@@ -139,6 +149,7 @@ struct SyntaxSpan: Equatable, Sendable {
         moved.content.location += delta
         moved.blockRange?.location += delta
         moved.markers = markers.map { NSRange(location: $0.location + delta, length: $0.length) }
+        moved.indents = indents.map { NSRange(location: $0.location + delta, length: $0.length) }
         if case .table(let table?) = kind {
             moved.kind = .table(table.shifted(by: delta))
         }

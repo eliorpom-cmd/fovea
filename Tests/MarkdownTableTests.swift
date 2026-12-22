@@ -172,3 +172,17 @@ final class MarkdownTableTests: XCTestCase {
         XCTAssertEqual(text(source, grid.rows[1].cells[0].content), "Zoë")
     }
 }
+
+extension MarkdownTable {
+    /// The table written on every line of a range.
+    static func scan(utf16: [UInt16], in range: NSRange) -> MarkdownTable? {
+        var lines: [NSRange] = []
+        var start = range.location
+        for offset in range.location..<range.upperBound where utf16[offset] == 10 {
+            lines.append(NSRange(location: start, length: offset - start))
+            start = offset + 1
+        }
+        if start < range.upperBound { lines.append(NSRange(location: start, length: range.upperBound - start)) }
+        return scan(utf16: utf16, lines: lines)
+    }
+}

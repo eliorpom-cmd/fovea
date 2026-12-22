@@ -62,6 +62,12 @@ final class ImageStore {
         return document.deletingLastPathComponent().appendingPathComponent(decoded).standardizedFileURL
     }
 
+    /// Does this source lead to the network?
+    static func isRemote(_ source: String) -> Bool {
+        let lowercased = source.lowercased()
+        return ["http://", "https://", "//"].contains { lowercased.hasPrefix($0) }
+    }
+
     // MARK: - Loading
 
     func entry(for source: String, relativeTo document: URL?) -> Entry {

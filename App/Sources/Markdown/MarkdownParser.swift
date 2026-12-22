@@ -54,7 +54,8 @@ struct MarkdownParser {
         // Footnotes are not parsed by `swift-markdown`: verified, `[^1]`
         // comes out as plain text. They are therefore detected by a custom
         // pass, the pattern being unambiguous (§4.1).
-        spans.append(contentsOf: Footnotes.scan(utf16: utf16, skippingCodeIn: builder.verbatimRanges))
+        let literal = builder.verbatimRanges + spans.filter { $0.kind == .frontMatter }.map(\.range)
+        spans.append(contentsOf: Footnotes.scan(utf16: utf16, skippingCodeIn: literal))
 
         // Bare URLs, for the same reason and by the same means: the GFM
         // autolink extension is in `cmark-gfm` and not in what
@@ -73,6 +74,20 @@ struct MarkdownParser {
             }
         } + builder.verbatimRanges
         spans.append(contentsOf: Autolinks.scan(utf16: utf16, skipping: claimed))
+
+        // Two more things cmark consumes without a word: the definitions of
+        // reference links, and the backslashes that make a character literal.
+        let definitions = LinkDefinitions.scan(utf16: utf16, skipping: literal)
+        spans.append(contentsOf: definitions)
+        let addresses = spans.flatMap { span -> [NSRange] in
+            switch span.kind {
+            case .link where span.markers.isEmpty: [span.range]
+            case .link, .image: span.markers
+            default: []
+            }
+        }
+        spans.append(contentsOf: Escapes.scan(utf16: utf16,
+                                              skipping: literal + addresses + definitions.map(\.range)))
 
         return Result(spans: spans, positions: positions)
     }
@@ -121,7 +136,45 @@ struct MarkdownParser {
         /// code block would become a footnote (§6).
         var verbatimRanges: [NSRange] = []
 
+        /// A block other lines can belong to: a blockquote or a list item.
+        ///
+        /// The lines inside it open with its own syntax — a `>`, or as many
+        /// spaces as the item's marker is wide — before the block they carry
+        /// even starts. Every construct read line by line has to step over
+        /// that first: a fence, a delimiter row or a second `>` was looked
+        /// for at the start of the *line*, so nothing nested was ever found.
+        private enum Container {
+            case quote
+            /// `width` is the indentation its following lines owe it;
+            /// `contentStart` is where the content starts on its own line.
+            case item(width: Int, firstLine: Int, contentStart: Int)
+        }
+
+        /// The blocks around the node being visited, outermost first.
+        private var containers: [Container] = []
+        /// The index, in `spans`, of the innermost of them.
+        private var owner: Int?
+
+        private var listLevel: Int {
+            containers.reduce(0) { if case .item = $1 { $0 + 1 } else { $0 } }
+        }
+        private var quoteLevel: Int {
+            containers.reduce(0) { if case .quote = $1 { $0 + 1 } else { $0 } }
+        }
+
+        init(positions: SourcePositionMap, utf16: [UInt16], bodyStart: Int) {
+            self.positions = positions
+            self.utf16 = utf16
+            self.bodyStart = bodyStart
+        }
+
         mutating func visit(_ markup: Markup, depth: Int) {
+            let outerContainers = containers
+            let outerOwner = owner
+            defer {
+                containers = outerContainers
+                owner = outerOwner
+            }
             switch markup {
             case let node as Heading:          emitHeading(node, depth: depth)
             case let node as Strong:           emitWrapping(node, kind: .strong, depth: depth)
@@ -135,8 +188,9 @@ struct MarkdownParser {
             case let node as ListItem:         emitListItem(node, depth: depth)
             case let node as ThematicBreak:    emitThematicBreak(node, depth: depth)
             case let node as Table:            emitTable(node, depth: depth)
-            case let node as HTMLBlock:        markVerbatim(node)
-            case let node as InlineHTML:       markVerbatim(node)
+            case let node as HTMLBlock:        emitHTML(node, kind: .htmlBlock, depth: depth)
+            case let node as InlineHTML:       emitHTML(node, kind: .inlineHTML, depth: depth)
+            case let node as Paragraph:        hideIndents(of: node, keepingText: false)
             default:                           break
             }
 
@@ -168,11 +222,12 @@ struct MarkdownParser {
             // content starts at column 1. The complement is then empty at
             // the start and covers the underline row, which is correct.
             let inner = contentRange(of: node) ?? full
+            hideIndents(of: node, keepingText: false)
             spans.append(SyntaxSpan(kind: .heading(level: node.level),
                                     range: full,
                                     markers: complement(of: inner, in: full),
                                     content: inner,
-                                    depth: depth))
+                                    depth: depth, listLevel: listLevel, quoteLevel: quoteLevel))
         }
 
         private mutating func emitLink(_ node: Link, depth: Int) {
@@ -192,7 +247,7 @@ struct MarkdownParser {
                                     range: full,
                                     markers: complement(of: inner, in: full),
                                     content: inner,
-                                    depth: depth))
+                                    depth: depth, listLevel: listLevel, quoteLevel: quoteLevel))
         }
 
         // MARK: Nodes whose content must be read from the text
@@ -219,30 +274,39 @@ struct MarkdownParser {
             guard let full = range(of: node) else { return }
             verbatimRanges.append(full)
 
-            let backtick = UInt16(UnicodeScalar("`").value)
-            let tilde = UInt16(UnicodeScalar("~").value)
-            let opening = lineRange(at: full.location)
-            let fenceLength = max(countLeading(backtick, from: opening.location, limit: opening.length),
-                                  countLeading(tilde, from: opening.location, limit: opening.length))
+            hideIndents(of: node, keepingText: true)
 
-            guard fenceLength >= 3 else {
+            let firstLine = lineRange(at: full.location)
+            let opening = blockLine(firstLine)
+            guard fenceLength(at: opening) >= 3 else {
                 // Block indented by four spaces: no fence to hide, the
-                // indentation *is* the content as the user wrote it.
+                // indentation *is* the content as the user wrote it. The
+                // range starts at the line rather than after the first
+                // line's indentation, or that line alone would be laid out
+                // like prose.
+                let whole = NSRange(location: opening.location, length: NSMaxRange(full) - opening.location)
                 spans.append(SyntaxSpan(kind: .codeBlock(language: nil),
-                                        range: full, markers: [], content: full, depth: depth))
+                                        range: whole, markers: [], content: whole, depth: depth,
+                                        listLevel: listLevel, quoteLevel: quoteLevel))
                 return
             }
 
-            let closing = closingFenceRange(in: full, openingLine: opening)
-            let contentStart = min(opening.location + opening.length + 1, full.location + full.length)
-            let contentEnd = closing?.location ?? (full.location + full.length)
-            let content = NSRange(location: contentStart, length: max(0, contentEnd - contentStart))
+            let end = NSMaxRange(full)
+            var closing: NSRange?
+            let last = lineRange(at: max(full.location, end - 1))
+            if last.location > firstLine.location {
+                let candidate = blockLine(last)
+                if fenceLength(at: candidate) >= 3 { closing = candidate }
+            }
+            let contentStart = min(NSMaxRange(firstLine) + 1, end)
+            let contentEnd = closing == nil ? end : max(contentStart, last.location)
+            let content = NSRange(location: contentStart, length: contentEnd - contentStart)
 
             spans.append(SyntaxSpan(kind: .codeBlock(language: node.language),
-                                    range: full,
+                                    range: NSRange(location: opening.location, length: end - opening.location),
                                     markers: [opening, closing].compactMap { $0 },
                                     content: content,
-                                    depth: depth))
+                                    depth: depth, listLevel: listLevel, quoteLevel: quoteLevel))
         }
 
         /// The `>` repeats on every line: a marker is therefore needed per
@@ -254,25 +318,49 @@ struct MarkdownParser {
             let end = full.location + full.length
             while cursor < end {
                 let line = lineRange(at: cursor)
-                if let prefix = quotePrefix(in: line) { markers.append(prefix) }
+                if let prefix = quotePrefix(in: blockLine(line)) { markers.append(prefix) }
                 cursor = line.location + line.length + 1
             }
+            containers.append(.quote)
             let contentStart = markers.first.map { $0.location + $0.length } ?? full.location
             spans.append(SyntaxSpan(kind: .blockQuote(depth: depth),
                                     range: full,
                                     markers: markers,
                                     content: NSRange(location: contentStart,
                                                      length: max(0, end - contentStart)),
-                                    depth: depth))
+                                    depth: depth, listLevel: listLevel, quoteLevel: quoteLevel))
+            owner = spans.count - 1
         }
 
         /// The marker of an item is everything that precedes its first
         /// content: the indentation, the bullet or the number, and for a
         /// task the checkbox — `- [x] ` as a single unit.
         private mutating func emitListItem(_ node: ListItem, depth: Int) {
-            guard let full = range(of: node), let inner = contentRange(of: node) else { return }
-            let markerRange = NSRange(location: full.location, length: max(0, inner.location - full.location))
-            guard let marker = listMarker(in: markerRange) else { return }
+            guard let full = range(of: node) else { return }
+            let firstLine = lineRange(at: full.location)
+            guard let marker = listMarker(in: NSRange(location: full.location,
+                                                      length: NSMaxRange(firstLine) - full.location)) else { return }
+
+            // The indentation in front of a nested item belongs to the block
+            // around it.
+            hideIndent(of: firstLine, upTo: full.location)
+            let bullet = itemContentStart(from: full.location, line: firstLine)
+
+            // An item with nothing written yet still is one: its marker is
+            // the whole line. It used to be dropped, and showed as a bare `-`
+            // among bullets. The same goes for an item whose content starts
+            // on the next line.
+            var contentStart = bullet
+            if let inner = contentRange(of: node), inner.location <= NSMaxRange(firstLine) {
+                contentStart = min(inner.location, NSMaxRange(firstLine))
+                // A quote or a list opening on the item's own line starts at
+                // its marker, which is where `inner` starts too.
+                contentStart = max(contentStart, min(bullet, NSMaxRange(firstLine)))
+            } else if node.checkbox != nil {
+                contentStart = NSMaxRange(firstLine)
+            }
+            let markerStart = owner == nil ? firstLine.location : full.location
+            let markerRange = NSRange(location: markerStart, length: contentStart - markerStart)
 
             let kind: SyntaxSpan.Kind = switch node.checkbox {
             case .checked:   .taskItem(marker: marker, checked: true)
@@ -289,13 +377,6 @@ struct MarkdownParser {
             // back to the base style: they were drawn **to the left of their
             // own bullet**, and their source indentation showed up as blank
             // space in front of the text.
-            let firstLine = lineRange(at: full.location)
-            var quotes = 0
-            var ancestor = node.parent
-            while let current = ancestor {
-                if current is BlockQuote { quotes += 1 }
-                ancestor = current.parent
-            }
             // The layout range starts at the **line**, not at the marker.
             // cmark starts a nested item at its marker, after the source
             // indent; but a paragraph takes its style from its first
@@ -304,24 +385,33 @@ struct MarkdownParser {
             // parent's level, bullet included.
             let block = NSRange(location: firstLine.location,
                                 length: max(0, NSMaxRange(full) - firstLine.location))
+            let outer = blockLine(firstLine).location
+            containers.append(.item(width: max(1, bullet - outer),
+                                    firstLine: firstLine.location,
+                                    contentStart: bullet))
             spans.append(SyntaxSpan(kind: kind,
                                     range: firstLine,
                                     markers: [markerRange],
-                                    content: NSRange(location: inner.location,
-                                                     length: max(0, firstLine.location + firstLine.length - inner.location)),
+                                    content: NSRange(location: contentStart,
+                                                     length: NSMaxRange(firstLine) - contentStart),
                                     depth: depth,
                                     blockRange: block.length > firstLine.length ? block : nil,
-                                    quoteLevel: quotes))
+                                    listLevel: listLevel, quoteLevel: quoteLevel))
+            owner = spans.count - 1
         }
 
         private mutating func emitThematicBreak(_ node: ThematicBreak, depth: Int) {
             guard let full = range(of: node) else { return }
-            let line = lineRange(at: full.location)
+            // From the rule's own start: inside a quote or an item, the
+            // beginning of the line belongs to them.
+            hideIndents(of: node, keepingText: false)
+            let line = NSRange(location: full.location,
+                               length: NSMaxRange(lineRange(at: full.location)) - full.location)
             spans.append(SyntaxSpan(kind: .thematicBreak,
                                     range: line,
                                     markers: [line],
                                     content: NSRange(location: line.location, length: 0),
-                                    depth: depth))
+                                    depth: depth, listLevel: listLevel, quoteLevel: quoteLevel))
         }
 
         /// The grid is read from the source rather than from the tree: cmark
@@ -330,16 +420,138 @@ struct MarkdownParser {
         /// `MarkdownTable`.
         private mutating func emitTable(_ node: Table, depth: Int) {
             guard let full = range(of: node) else { return }
-            let table = MarkdownTable.scan(utf16: utf16, in: full)
+            hideIndents(of: node, keepingText: true)
+            let table = MarkdownTable.scan(utf16: utf16, lines: lines(of: full).map(blockLine))
             spans.append(SyntaxSpan(kind: .table(table),
                                     range: full,
                                     markers: table?.markerRanges ?? [],
                                     content: full,
-                                    depth: depth))
+                                    depth: depth, listLevel: listLevel, quoteLevel: quoteLevel))
         }
 
-        private mutating func markVerbatim(_ node: Markup) {
-            if let range = range(of: node) { verbatimRanges.append(range) }
+        private mutating func emitHTML(_ node: Markup, kind: SyntaxSpan.Kind, depth: Int) {
+            guard let full = range(of: node) else { return }
+            verbatimRanges.append(full)
+            if kind == .htmlBlock { hideIndents(of: node, keepingText: true) }
+            spans.append(SyntaxSpan(kind: kind, range: full, markers: [], content: full, depth: depth,
+                                    listLevel: listLevel, quoteLevel: quoteLevel))
+        }
+
+        // MARK: Lines inside containers
+
+        /// What is left of a line once the blocks around the current node
+        /// have taken their part of it.
+        private func blockLine(_ line: NSRange) -> NSRange {
+            let start = stepInto(line).start
+            return NSRange(location: start, length: NSMaxRange(line) - start)
+        }
+
+        /// Steps over the syntax of every enclosing block, and reports the
+        /// indentation met on the way: the spaces a list item is owed.
+        ///
+        /// A line can stop short — `lazy` text carried on without its `>` or
+        /// its spaces belongs to the block all the same. The walk then stays
+        /// where it is.
+        private func stepInto(_ line: NSRange) -> (start: Int, indents: [NSRange]) {
+            let end = NSMaxRange(line)
+            var position = line.location
+            var indents: [NSRange] = []
+            for container in containers {
+                switch container {
+                case .quote:
+                    guard let prefix = quotePrefix(in: NSRange(location: position, length: end - position)) else {
+                        return (position, indents)
+                    }
+                    position = NSMaxRange(prefix)
+                case .item(let width, let firstLine, let contentStart):
+                    if firstLine == line.location {
+                        position = max(position, min(contentStart, end))
+                        continue
+                    }
+                    let start = position
+                    var columns = 0
+                    while position < end, columns < width, isBlank(utf16[position]) {
+                        columns += utf16[position] == 9 ? 4 - columns % 4 : 1
+                        position += 1
+                    }
+                    if position > start {
+                        indents.append(NSRange(location: start, length: position - start))
+                    }
+                    guard columns >= width else { return (position, indents) }
+                }
+            }
+            return (position, indents)
+        }
+
+        /// Records the source indentation of a block's lines as syntax of the
+        /// quote or item it sits in.
+        ///
+        /// - Parameter keepingText: true for a block whose own leading spaces
+        ///   mean something — code, HTML. Only what the containers are owed
+        ///   is hidden there: the rest is the author's indentation.
+        private mutating func hideIndents(of node: Markup, keepingText: Bool) {
+            guard owner != nil, let full = range(of: node) else { return }
+            for line in lines(of: full) {
+                if keepingText {
+                    record(stepInto(line).indents)
+                } else {
+                    hideIndent(of: line, upTo: NSMaxRange(line))
+                }
+            }
+        }
+
+        /// Same, for one line, up to the first character that isn't a blank.
+        private mutating func hideIndent(of line: NSRange, upTo limit: Int) {
+            guard owner != nil else { return }
+            let (start, indents) = stepInto(line)
+            var end = start
+            while end < limit, isBlank(utf16[end]) { end += 1 }
+            // A line of blanks only separates two paragraphs: hidden, it
+            // would lose its height and weld them together.
+            guard end < NSMaxRange(line) else { return }
+            record(indents + (end > start ? [NSRange(location: start, length: end - start)] : []))
+        }
+
+        private mutating func record(_ indents: [NSRange]) {
+            guard let owner, !indents.isEmpty else { return }
+            spans[owner].indents.append(contentsOf: indents)
+        }
+
+        /// The lines a range touches, whole, terminators excluded.
+        private func lines(of range: NSRange) -> [NSRange] {
+            var result: [NSRange] = []
+            var cursor = range.location
+            while cursor < NSMaxRange(range) {
+                let line = lineRange(at: cursor)
+                result.append(line)
+                cursor = NSMaxRange(line) + 1
+            }
+            return result
+        }
+
+        private func isBlank(_ unit: UInt16) -> Bool { unit == 32 || unit == 9 }
+
+        /// Where the content of an item starts: after its bullet or number,
+        /// and the one to four spaces that follow. Beyond four, the extra
+        /// ones already are the content — an indented code block.
+        private func itemContentStart(from start: Int, line: NSRange) -> Int {
+            let end = NSMaxRange(line)
+            var offset = start
+            while offset < end, !isBlank(utf16[offset]) { offset += 1 }
+            var spaces = 0
+            while offset + spaces < end, isBlank(utf16[offset + spaces]) { spaces += 1 }
+            if offset + spaces == end || spaces > 4 { spaces = min(1, spaces) }
+            return offset + spaces
+        }
+
+        /// How many backticks or tildes open this line, after up to three
+        /// spaces.
+        private func fenceLength(at line: NSRange) -> Int {
+            var start = line.location
+            while start < NSMaxRange(line), start - line.location < 3, utf16[start] == 32 { start += 1 }
+            let room = NSMaxRange(line) - start
+            return max(countLeading(UInt16(UnicodeScalar("`").value), from: start, limit: room),
+                       countLeading(UInt16(UnicodeScalar("~").value), from: start, limit: room))
         }
 
         // MARK: Tools
@@ -394,26 +606,12 @@ struct MarkdownParser {
             positions.lineRange(containing: location)
         }
 
-        /// The last line of the block, if it is indeed a closing fence. An
-        /// unclosed block has none: the most frequent case while typing (§6).
-        private func closingFenceRange(in full: NSRange, openingLine: NSRange) -> NSRange? {
-            let end = full.location + full.length
-            guard end > openingLine.location + openingLine.length else { return nil }
-            let last = lineRange(at: max(full.location, end - 1))
-            guard last.location > openingLine.location else { return nil }
-            let backtick = UInt16(UnicodeScalar("`").value)
-            let tilde = UInt16(UnicodeScalar("~").value)
-            let fence = max(countLeading(backtick, from: last.location, limit: last.length),
-                            countLeading(tilde, from: last.location, limit: last.length))
-            return fence >= 3 ? last : nil
-        }
-
         /// `> ` at the start of a line, optional space included.
         private func quotePrefix(in line: NSRange) -> NSRange? {
             let space = UInt16(UnicodeScalar(" ").value)
             let angle = UInt16(UnicodeScalar(">").value)
             var offset = 0
-            while offset < line.length, utf16[line.location + offset] == space { offset += 1 }
+            while offset < line.length, offset < 3, utf16[line.location + offset] == space { offset += 1 }
             guard offset < line.length, utf16[line.location + offset] == angle else { return nil }
             offset += 1
             if offset < line.length, utf16[line.location + offset] == space { offset += 1 }

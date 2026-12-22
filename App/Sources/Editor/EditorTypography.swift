@@ -13,7 +13,7 @@ import AppKit
 /// thread-safe, and the only alternative would be a lock paid for on every
 /// character rendered.
 @MainActor
-struct EditorTypography: Equatable {
+struct EditorTypography: Hashable {
 
     /// Family name, or `nil` for the system font (SF Pro, the default from
     /// §7). The user can choose another one, including a font they imported
@@ -40,7 +40,15 @@ struct EditorTypography: Equatable {
     /// Inline code is very slightly reduced: at equal size, a monospaced
     /// font looks bigger than the proportional font around it and makes the
     /// line bulge.
-    var inlineCode: NSFont { mono(size: bodySize * 0.92) }
+    var inlineCode: NSFont { inlineCode(in: body) }
+
+    /// Inline code follows the text it sits in: in a heading, it has the
+    /// heading's size and weight.
+    func inlineCode(in surrounding: NSFont) -> NSFont {
+        let regular = mono(size: (surrounding.pointSize * 0.92 * 100).rounded() / 100)
+        guard NSFontManager.shared.traits(of: surrounding).contains(.boldFontMask) else { return regular }
+        return FontCache.shared.bold(of: regular)
+    }
     var codeBlock: NSFont { mono(size: bodySize * 0.92) }
 
     /// Heading scale. Six levels in a writing app isn't six sizes: past the
@@ -93,17 +101,16 @@ struct EditorTypography: Equatable {
         (bodySize * 1.6 * CGFloat(level + 1)).rounded()
     }
 
-    /// Indentation of a list item, counting the blockquotes it sits in.
-    func itemIndent(for span: SyntaxSpan) -> CGFloat {
-        listIndent(level: SyntaxSpan.listLevel(forDepth: span.depth)) + quoteIndent * CGFloat(span.quoteLevel)
-    }
-
-    /// Indentation of the list or task item a blockquote sits in, or 0
-    /// when the quote isn't inside any item.
+    /// Where the text of a construct starts, from the column's edge: one step
+    /// per list item and per blockquote around it, itself included.
     ///
-    /// The innermost item wins, and it is the last one still open.
-    func enclosingItemIndent(of quote: SyntaxSpan, in open: OpenListItems) -> CGFloat {
-        open.innermost(around: quote).map(itemIndent(for:)) ?? 0
+    /// One rule for all of them. Quotes, items, code blocks and tables each
+    /// used to work out their own, and each forgot some of the others: a code
+    /// block in a list went back to the margin, a quote in a quote stayed at
+    /// the level of the first.
+    func indent(for span: SyntaxSpan) -> CGFloat {
+        (span.listLevel > 0 ? listIndent(level: span.listLevel - 1) : 0)
+            + quoteIndent * CGFloat(span.quoteLevel)
     }
 
     /// Gap between the bullet and the text it introduces.
@@ -244,32 +251,13 @@ final class FontCache {
         return resolved
     }
 
+    func bold(of base: NSFont) -> NSFont {
+        let key = Key(name: base.fontName, size: base.pointSize, weight: 1, italic: false, mono: true)
+        if let hit = cache[key] { return hit }
+        let resolved = NSFontManager.shared.convert(base, toHaveTrait: .boldFontMask)
+        cache[key] = resolved
+        return resolved
+    }
+
     func clear() { cache.removeAll(keepingCapacity: true) }
-}
-
-/// The list and task items still open while walking spans sorted by position.
-///
-/// The decorations are rebuilt on every keystroke: searching the whole
-/// document for the item around each quote took the cycle past its budget.
-/// Carried along the walk, the answer is only ever a few items away.
-struct OpenListItems {
-    private var items: [SyntaxSpan] = []
-
-    /// To be called on every span, in order.
-    mutating func visit(_ span: SyntaxSpan) {
-        switch span.kind {
-        case .listItem, .taskItem:
-            // An item as deep as this one, or deeper, ended before it.
-            while let last = items.last, last.depth >= span.depth { items.removeLast() }
-            items.append(span)
-        default:
-            break
-        }
-    }
-
-    func innermost(around quote: SyntaxSpan) -> SyntaxSpan? {
-        items.last { item in
-            item.depth < quote.depth && NSLocationInRange(quote.range.location, item.layoutRange)
-        }
-    }
 }

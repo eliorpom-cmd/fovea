@@ -31,8 +31,11 @@ import Foundation
 ///   *everything that follows*: the rest of the document either becomes code
 ///   or stops being code. This is the most frequent case in §6, and the most
 ///   visible.
-/// - **An edit inside an existing code block.** Its scope already extends
-///   past blank lines, which no longer delimit anything inside it.
+/// - **An edit inside an existing code or HTML block.** Its scope already
+///   extends past blank lines, which no longer delimit anything inside it.
+///
+/// Everything else that spans blank lines — a list item with several
+/// paragraphs, a quote, a table — is taken **whole**: see `extents`.
 enum IncrementalParse {
 
     /// The scope to re-parse, or `nil` if everything must be redone.
@@ -41,11 +44,15 @@ enum IncrementalParse {
     ///   - text: the text **after** the edit.
     ///   - editedRange: the modified range, in the text after the edit.
     ///   - inserted: the inserted text, used to detect a code fence.
-    ///   - existingCodeBlocks: the code blocks known **before** the edit.
+    ///   - literalBlocks: the code and HTML blocks, in the text **after** the
+    ///     edit (see `shift`).
+    ///   - extents: every block that must be parsed whole, in the text after
+    ///     the edit, sorted by position.
     static func scope(in text: NSString,
                       editedRange: NSRange,
                       inserted: String,
-                      existingCodeBlocks: [NSRange]) -> NSRange? {
+                      literalBlocks: [NSRange],
+                      extents: [NSRange] = []) -> NSRange? {
 
         // A code block fence reshuffles everything that follows.
         //
@@ -69,27 +76,32 @@ enum IncrementalParse {
 
         // Editing **inside** a code block: blank lines no longer delimit
         // anything there, block-scoped re-parsing has no meaning.
-        if existingCodeBlocks.contains(where: { NSIntersectionRange($0, editedRange).length > 0
+        if literalBlocks.contains(where: { NSIntersectionRange($0, editedRange).length > 0
                                                 || NSLocationInRange(editedRange.location, $0) }) {
             return nil
         }
 
         var block = blockRange(in: text, around: editedRange)
 
-        // A **neighbouring** code block does not justify redoing everything,
-        // but it cannot be cut in two: a fragment starting in the middle of
-        // a code block would see its closing fence without its opening one,
-        // and read the rest as code.
-        //
-        // The first version rejected these cases and fell back to a full
-        // parse, which, on a document containing a code block every six
-        // paragraphs, amounted to having no incremental parsing at all.
-        for codeBlock in existingCodeBlocks where NSIntersectionRange(codeBlock, block).length > 0 {
-            block = NSUnionRange(block, codeBlock)
+        // A block that the scope cuts in two can't be parsed in isolation. A
+        // code block's closing fence would read as an opening one; the second
+        // paragraph of a list item would come out as an ordinary paragraph,
+        // at the margin, and stay there until the next full parse. So the
+        // scope grows to hold whole blocks, and again for as long as growing
+        // reaches new ones.
+        let blocks = literalBlocks + extents
+        var grew = true
+        while grew {
+            grew = false
+            for other in blocks where NSIntersectionRange(other, block).length > 0 {
+                let union = NSUnionRange(block, NSIntersectionRange(other, NSRange(location: 0, length: text.length)))
+                if union != block {
+                    block = union
+                    grew = true
+                }
+            }
         }
-        // Widening the range may have touched a new code block: past half
-        // the document, a full parse is cheaper than this domino chain
-        // anyway.
+        // Past half the document, a full parse is cheaper anyway.
         if block.length * 2 >= text.length { return nil }
         return block
     }
@@ -107,17 +119,40 @@ enum IncrementalParse {
         return NSRange(location: start, length: max(0, end - start))
     }
 
+    /// Where a range from before an edit stands after it.
+    ///
+    /// The blocks known when a key is pressed are positioned in the text from
+    /// *before* the keystroke, and were compared with a scope computed on the
+    /// text from after it. Close enough for one letter; off by a paragraph
+    /// after a paste.
+    static func shift(_ range: NSRange, editedRange: NSRange, delta: Int) -> NSRange {
+        let oldEnd = editedRange.upperBound - delta
+        if range.upperBound <= editedRange.location { return range }
+        if range.location >= oldEnd {
+            return NSRange(location: range.location + delta, length: range.length)
+        }
+        let start = min(range.location, editedRange.location)
+        let end = range.upperBound >= oldEnd ? range.upperBound + delta : editedRange.upperBound
+        return NSRange(location: start, length: max(0, end - start))
+    }
+
     // MARK: - Details
 
     /// Walks back to the start of the n-th preceding block.
     private static func blockBoundaryBackward(in text: NSString, from location: Int, blocks: Int) -> Int {
+        // Runs of blank lines are counted, not lines: two in a row only
+        // separate once, and counting each left no margin block at all.
         var index = min(location, text.length)
         var found = 0
+        var inRun = false
         while index > 0 {
             let lineStart = text.lineRange(for: NSRange(location: index - 1, length: 0)).location
             if isBlank(text, lineAt: lineStart) {
-                found += 1
+                if !inRun { found += 1 }
+                inRun = true
                 if found >= blocks { return lineStart }
+            } else {
+                inRun = false
             }
             if lineStart == 0 { return 0 }
             index = lineStart
@@ -128,11 +163,15 @@ enum IncrementalParse {
     private static func blockBoundaryForward(in text: NSString, from location: Int, blocks: Int) -> Int {
         var index = min(location, text.length)
         var found = 0
+        var inRun = false
         while index < text.length {
             let line = text.lineRange(for: NSRange(location: index, length: 0))
             if isBlank(text, lineAt: line.location) {
-                found += 1
+                if !inRun { found += 1 }
+                inRun = true
                 if found >= blocks { return line.upperBound }
+            } else {
+                inRun = false
             }
             if line.upperBound <= index { return text.length }
             index = line.upperBound
@@ -198,8 +237,17 @@ extension MarkdownParser {
     /// The excerpt is parsed as a standalone document, which is exactly the
     /// assumption `IncrementalParse.scope` verified before splitting it out:
     /// a block delimited by blank lines reads correctly without its context.
-    static func parse(_ text: String, offsetBy offset: Int) -> [SyntaxSpan] {
-        let spans = offset == 0 ? parse(text).spans : parse(text).spans.map { $0.shifted(by: offset) }
+    ///
+    /// - Parameter definitions: the document's `[ref]: https://…` lines. A
+    ///   reference link means nothing without its definition, usually at the
+    ///   very end of the file: parsed alone, the paragraph being typed in lost
+    ///   all of its links.
+    static func parse(_ text: String, offsetBy offset: Int, definitions: String = "") -> [SyntaxSpan] {
+        let length = text.utf16.count
+        let found = definitions.isEmpty
+            ? parse(text).spans
+            : parse(text + "\n\n" + definitions).spans.filter { $0.range.location < length }
+        let spans = offset == 0 ? found : found.map { $0.shifted(by: offset) }
         // Sorted by position, so that `splice` returns a sorted list and
         // `SpanIndex` has nothing left to sort. The fragment is small: this
         // sort replaces the whole-document one, on every keystroke.

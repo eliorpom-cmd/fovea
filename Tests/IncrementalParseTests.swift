@@ -53,7 +53,7 @@ final class IncrementalParseTests: XCTestCase {
         let scope = IncrementalParse.scope(in: text,
                                            editedRange: NSRange(location: 16, length: 3),
                                            inserted: "```",
-                                           existingCodeBlocks: [])
+                                           literalBlocks: [])
         XCTAssertNil(scope, "A code block fence must force a full re-parse")
     }
 
@@ -64,7 +64,7 @@ final class IncrementalParseTests: XCTestCase {
         let scope = IncrementalParse.scope(in: text,
                                            editedRange: NSRange(location: 18, length: 1),
                                            inserted: "x",
-                                           existingCodeBlocks: [NSRange(location: 0, length: 31)])
+                                           literalBlocks: [NSRange(location: 0, length: 31)])
         XCTAssertNil(scope)
     }
 
@@ -79,7 +79,7 @@ final class IncrementalParseTests: XCTestCase {
         let scope = try XCTUnwrap(IncrementalParse.scope(in: text,
                                                          editedRange: NSRange(location: text.length / 2, length: 1),
                                                          inserted: "x",
-                                                         existingCodeBlocks: []))
+                                                         literalBlocks: []))
         XCTAssertLessThan(scope.length, text.length / 4,
                           "Ordinary typing must only re-parse a neighbourhood")
     }
@@ -91,7 +91,7 @@ final class IncrementalParseTests: XCTestCase {
         XCTAssertNil(IncrementalParse.scope(in: text,
                                             editedRange: NSRange(location: 16, length: 1),
                                             inserted: "x",
-                                            existingCodeBlocks: []))
+                                            literalBlocks: []))
     }
 
     // MARK: - The neighbourhood margin
@@ -143,7 +143,7 @@ final class IncrementalParseTests: XCTestCase {
         guard let scope = IncrementalParse.scope(in: edited as NSString,
                                                  editedRange: editedRange,
                                                  inserted: insert,
-                                                 existingCodeBlocks: codeBlocks) else {
+                                                 literalBlocks: codeBlocks) else {
             return // Full re-parse requested: nothing to compare.
         }
         let fragment = (edited as NSString).substring(with: scope)

@@ -90,7 +90,7 @@ enum DocumentPrinting {
         // Tables get the text's width, padding excluded: see
         // `EditorController.renderedColumnWidth`.
         let grid = max(1, width - (view.textContainer?.lineFragmentPadding ?? 0) * 2)
-        MarkdownRenderer(typography: typography, availableWidth: grid)
+        MarkdownRenderer(typography: typography, documentURL: documentURL, availableWidth: grid)
             .render(storage, spans: parsed.spans, revealed: [], in: whole)
         storage.endEditing()
         view.decorations = EditorDecoration.build(from: parsed.spans, in: storage,
@@ -162,12 +162,19 @@ final class PrintedPage: NSView {
             // Line spacing puts the surplus **above** the letters, and the
             // descenders of the line before reach into that surplus: a break
             // at the very top printed their tips at the top of the next sheet.
-            let font = line.attributedString.length > line.characterRange.location
-                ? line.attributedString.attribute(.font, at: line.characterRange.location,
-                                                  effectiveRange: nil) as? NSFont
-                : nil
-            let letters = (font ?? text.typography.body).ascender - (font ?? text.typography.body).descender
-            let top = max(bounds.minY, bounds.maxY - letters - 1) + origin.y
+            //
+            // The tallest letters of the line, not the first ones: those are
+            // often a hidden marker, a hundredth of a point tall, and a break
+            // through a heading or a list item was left where it fell.
+            var letters: CGFloat = 0
+            line.attributedString.enumerateAttribute(.font, in: line.characterRange) { value, _, _ in
+                if let font = value as? NSFont { letters = max(letters, font.ascender - font.descender) }
+            }
+            let body = text.typography.body.ascender - text.typography.body.descender
+            // An image or a wrapped table row: the line holds a drawing that
+            // starts at its top.
+            let isDrawn = bounds.height > max(letters, body) * 2.2
+            let top = (isDrawn ? bounds.minY : max(bounds.minY, bounds.maxY - max(letters, 1) - 1)) + origin.y
             // A break already in the empty band above the letters stays put:
             // AppKit raises if a break moves down.
             if top < oldBottom, top >= bottomLimit { newBottom.pointee = top }

@@ -252,7 +252,7 @@ final class ListRenderingTests: XCTestCase {
             default: false
             }
         }, "No item at \(location)")
-        return EditorTypography.default.itemIndent(for: item)
+        return EditorTypography.default.indent(for: item)
     }
 
     private func quoteBar(in source: String) throws -> EditorDecoration {

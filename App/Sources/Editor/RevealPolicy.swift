@@ -116,11 +116,12 @@ enum RevealPolicy {
                     revealed.insert(candidate)
                 }
             case .wholeBlock:
-                // A delimited block does not reveal under a selection: its
-                // two fences are whole lines, and making them reappear in
-                // the middle of a mouse drag would vertically shift what the
-                // user is aiming at.
-                if selection.length == 0, contains(span.range, caret) {
+                // A selection **inside** the block keeps it revealed: the click
+                // that started it already had. Closing it back up as soon as
+                // the drag began shifted the lines under the pointer, and
+                // turned a table back into a grid in the middle of a
+                // selection. One that reaches past the block reveals nothing.
+                if encloses(span.range, selection) {
                     revealed.insert(candidate)
                 }
             }

@@ -57,6 +57,10 @@ extension Theme {
         /// which avoids muddy flat colors in dark mode.
         static let fillQuaternary = ns(light: (0x747480, 0.05), dark: (0x767680, 0.16))
 
+        /// Inline code sits on one line of text rather than in a block of its own:
+        /// at the block's 5 % its background could not be seen.
+        static let fillInlineCode = ns(light: (0x747480, 0.10), dark: (0x767680, 0.26))
+
         /// The user's text. Not pure black: on a white background, pure black
         /// vibrates over long reading.
         static let label = ns(light: (0x000000, 0.88), dark: (0xFFFFFF, 0.92))

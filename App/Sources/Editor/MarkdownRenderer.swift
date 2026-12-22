@@ -56,24 +56,13 @@ struct MarkdownRenderer {
         // it by modifying it rather than being overwritten by it.
         let ordered = spans.indices.sorted { blockFirst(spans[$0], spans[$1]) }
 
-        // `ordered` isn't by position: what surrounds each quote is worked out
-        // beforehand, in one pass.
-        var openItems = OpenListItems()
-        var quoteOffsets: [Int: CGFloat] = [:]
-        for (index, span) in spans.enumerated() {
-            openItems.visit(span)
-            if case .blockQuote = span.kind, EditorController.touches(span.range, range) {
-                quoteOffsets[index] = typography.enclosingItemIndent(of: span, in: openItems)
-            }
-        }
-
         for index in ordered {
             let span = spans[index]
             // Bounds inclusive: see `EditorController.touches`. An empty edit
             // scope intersects nothing, and the fallback that used to fix this
             // case reprocessed the entire document.
             guard EditorController.touches(span.range, range) else { continue }
-            applyContentStyle(storage, span: span, quoteOffset: quoteOffsets[index] ?? 0)
+            applyContentStyle(storage, span: span, in: range)
         }
 
         // Masking comes last, on markers only: it must
@@ -214,17 +203,31 @@ struct MarkdownRenderer {
     /// during attribute application, before TextKit has laid anything
     /// out at all.
     static func isBlockImage(_ span: SyntaxSpan, in text: NSString) -> Bool {
-        guard case .image = span.kind,
+        guard case .image(let source, _) = span.kind,
               span.range.length > 0, span.range.upperBound <= text.length else { return false }
+
+        // An address on the network is never fetched (§4.4): there is nothing
+        // to draw, so its text is what is shown, as a link. The frame is kept
+        // for an image that has no text to show.
+        if ImageStore.isRemote(source), span.content.length > 0 { return false }
 
         let line = text.lineRange(for: NSRange(location: span.range.location, length: 0))
         guard span.range.upperBound <= line.upperBound else { return false }
 
-        let before = NSRange(location: line.location, length: span.range.location - line.location)
-        let after = NSRange(location: span.range.upperBound,
-                            length: line.upperBound - span.range.upperBound)
-        return isBlank(text, before) && isBlank(text, after)
+        // What the blocks around it put in front — `> `, `- ` — is not text.
+        let before = text.substring(with: NSRange(location: line.location,
+                                                  length: span.range.location - line.location))
+            .trimmingCharacters(in: Self.blockSyntax)
+        let after = text.substring(with: NSRange(location: span.range.upperBound,
+                                                 length: line.upperBound - span.range.upperBound))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if before.isEmpty, after.isEmpty { return true }
+        // `[![capture](a.png)](https://…)`: an image that is a link is still
+        // alone on its line.
+        return before == "[" && after.hasPrefix("](") && after.hasSuffix(")") && !after.contains("[")
     }
+
+    private static let blockSyntax = CharacterSet(charactersIn: " \t>-*+")
 
     /// A link's address, when it leads somewhere that can be opened.
     ///
@@ -263,12 +266,6 @@ struct MarkdownRenderer {
         return FileManager.default.fileExists(atPath: resolved.path) ? resolved : nil
     }
 
-    private static func isBlank(_ text: NSString, _ range: NSRange) -> Bool {
-        guard range.length > 0 else { return true }
-        let blanks = CharacterSet.whitespacesAndNewlines
-        return text.rangeOfCharacter(from: blanks.inverted, options: [], range: range).location == NSNotFound
-    }
-
     /// Toggles the markers of a single construct, **without touching the rest
     /// of its rendering**.
     ///
@@ -283,27 +280,26 @@ struct MarkdownRenderer {
             applyTable(storage, span: span, revealed: revealed)
             return
         }
-        // An inline image is not a block: see `isBlockImage`.
-        // It keeps its alt text — nothing will replace it — and
-        // its markers are masked to zero width like any others.
-        let blockImage = Self.isBlockImage(span, in: storage.mutableString)
+        // The indentation of the lines inside a quote or an item is syntax
+        // that never comes back: the drawn indent says the same thing.
+        for indent in span.indents where indent.upperBound <= storage.length {
+            MarkerMask.hide(in: storage, range: indent)
+        }
 
-        // The alt text of a block image, on the other hand, is part of what
-        // disappears: the image replaces it on screen, and leaving it visible
-        // would overlay the same information twice.
-        if blockImage, !revealed, span.content.length > 0,
-           span.content.upperBound <= storage.length {
-            MarkerMask.hideKeepingMetrics(in: storage, range: span.content, font: typography.body)
+        // The alt text of a block image is part of what disappears: the image
+        // replaces it on screen, and leaving it visible would overlay the same
+        // information twice. An inline image keeps its own — nothing replaces
+        // it. The line's height doesn't depend on any of this: it is reserved
+        // by the paragraph (`applyContentStyle`).
+        if case .image = span.kind, !revealed, span.range.upperBound <= storage.length,
+           Self.isBlockImage(span, in: storage.mutableString) {
+            MarkerMask.hide(in: storage, range: span.range)
+            return
         }
         for marker in span.markers {
             guard marker.length > 0, marker.upperBound <= storage.length else { continue }
             if revealed {
                 MarkerMask.reveal(in: storage, range: marker, font: markerFont(for: span))
-            } else if blockImage {
-                // The source is masked **without reducing the height**: the line
-                // must keep the space reserved for the image, otherwise the drawing
-                // would have nowhere to go.
-                MarkerMask.hideKeepingMetrics(in: storage, range: marker, font: typography.body)
             } else if case .thematicBreak = span.kind {
                 // The whole line is a marker: masking it to zero width
                 // would make the line itself disappear, and the rule would have
@@ -312,6 +308,34 @@ struct MarkdownRenderer {
             } else {
                 MarkerMask.hide(in: storage, range: marker)
             }
+        }
+        if case .heading = span.kind { layOutUnderline(storage, heading: span, revealed: revealed) }
+    }
+
+    /// The `===` or `---` row under a `setext` heading.
+    ///
+    /// Hidden like any marker, it left its line behind: one more heading-sized
+    /// gap between the title and its text. The line itself has to close.
+    private func layOutUnderline(_ storage: NSTextStorage, heading: SyntaxSpan, revealed: Bool) {
+        let text = storage.mutableString
+        let title = text.lineRange(for: NSRange(location: heading.content.upperBound, length: 0))
+        guard title.upperBound < heading.range.upperBound else { return }
+        let underline = text.lineRange(for: NSRange(location: title.upperBound,
+                                                    length: heading.range.upperBound - title.upperBound))
+        let style = typography.paragraphStyle()
+        style.firstLineHeadIndent = typography.indent(for: heading)
+        style.headIndent = style.firstLineHeadIndent
+        if !revealed {
+            style.lineHeightMultiple = 1
+            style.minimumLineHeight = 1
+            style.maximumLineHeight = 1
+        }
+        storage.addAttributes([.paragraphStyle: style, .font: typography.body], range: underline)
+        let marker = NSIntersectionRange(underline, heading.range)
+        if revealed {
+            MarkerMask.reveal(in: storage, range: marker, font: typography.body)
+        } else {
+            MarkerMask.hide(in: storage, range: marker)
         }
     }
 
@@ -336,9 +360,30 @@ struct MarkdownRenderer {
     /// estimate that was only accurate as long as the table *was* rendered in
     /// monospaced pitch, which is precisely what made it look like a
     /// code block.
-    func gridLayout(for table: MarkdownTable, in storage: NSTextStorage) -> TableLayout? {
-        TableLayout.measure(table, in: storage, typography: typography,
-                            available: gridWidth)
+    func grid(for table: MarkdownTable, span: SyntaxSpan, in storage: NSTextStorage) -> Grid? {
+        let available = max(1, gridWidth - typography.indent(for: span))
+        if !Self.isWrapped(table, in: storage),
+           let layout = TableLayout.measure(table, in: storage, typography: typography, available: available) {
+            return .inline(layout)
+        }
+        return WrappedTable.measure(table, in: storage.mutableString, typography: typography,
+                                    available: available).map(Grid.wrapped)
+    }
+
+    /// The two ways a table is drawn: on the text itself while every row fits
+    /// on a line, in its place once the cells have to wrap.
+    enum Grid {
+        case inline(TableLayout)
+        case wrapped(WrappedTable)
+    }
+
+    /// Has this table's text already been hidden in favour of wrapped cells?
+    /// There is nothing left to measure in it then.
+    private static func isWrapped(_ table: MarkdownTable, in storage: NSTextStorage) -> Bool {
+        guard let cell = table.rows.first?.cells.first(where: { $0.content.length > 0 }) else { return false }
+        return MarkerMask.isMasked(storage, at: cell.content.location)
+            && MarkerMask.isMasked(storage, at: cell.content.upperBound - 1)
+            && storage.attribute(.foveaWrapped, at: cell.content.location, effectiveRange: nil) != nil
     }
 
     /// Applies — or removes — a table's grid.
@@ -386,19 +431,80 @@ struct MarkdownRenderer {
         // construct reveals itself when touched, and a table is a construct
         // like any other.
         guard !revealed else {
-            showTableSource(storage, table: table)
+            showTableSource(storage, span: span, table: table)
             return
         }
 
-        // The source is also what gets shown for what **can't** be drawn: a
-        // malformed table, and a table wider than the column — which would
-        // wrap line by line, and a wrapped grid can't be read at all.
-        guard let layout = TableLayout.measure(table, in: storage, typography: typography,
-                                               available: gridWidth) else {
-            showTableSource(storage, table: table)
-            return
+        // The source is also what gets shown when there is no room for a
+        // grid, wrapped or not.
+        switch grid(for: table, span: span, in: storage) {
+        case .inline(let layout): layOutTable(storage, table: table, span: span, layout: layout)
+        case .wrapped(let layout): layOutWrapped(storage, table: table, span: span, layout: layout)
+        case nil: showTableSource(storage, span: span, table: table)
         }
-        layOutTable(storage, table: table, layout: layout)
+    }
+
+    /// Hides the rows and gives each the height its wrapped cells need:
+    /// `DecorationPainter` draws them there.
+    private func layOutWrapped(_ storage: NSTextStorage, table: MarkdownTable, span: SyntaxSpan,
+                               layout: WrappedTable) {
+        applyRowStyles(storage, table: table, span: span, clipping: true, reducedRuleLine: true)
+        MarkerMask.hide(in: storage, range: table.delimiter)
+        for (row, height) in zip(table.rows, layout.rows.map(\.height)) {
+            MarkerMask.hide(in: storage, range: row.line)
+            storage.addAttribute(.foveaWrapped, value: true, range: row.line)
+            let paragraph = paragraph(of: row.line, in: storage)
+            let style = NSMutableParagraphStyle()
+            if let current = storage.attribute(.paragraphStyle, at: paragraph.location,
+                                               effectiveRange: nil) as? NSParagraphStyle {
+                style.setParagraphStyle(current)
+            }
+            style.lineHeightMultiple = 1
+            style.minimumLineHeight = height
+            style.maximumLineHeight = height
+            storage.addAttribute(.paragraphStyle, value: style, range: paragraph)
+        }
+    }
+
+    /// The text of a cell, rendered on its own: formatting applied, syntax
+    /// gone. It is only ever drawn, so nothing has to stay in place.
+    func cellText(_ source: String, isHeader: Bool, alignment: MarkdownTable.Alignment) -> NSAttributedString {
+        // Behind a `|`, a cell that opens with `-` or `#` stays a sentence:
+        // no block starts inside a table.
+        let guarded = "| " + source.replacingOccurrences(of: "\\|", with: "|")
+        let storage = NSTextStorage(string: guarded)
+        let whole = NSRange(location: 0, length: storage.length)
+        let style = NSMutableParagraphStyle()
+        style.lineHeightMultiple = 1.15
+        style.lineBreakMode = .byWordWrapping
+        style.alignment = switch alignment {
+        case .left: .left
+        case .center: .center
+        case .right: .right
+        }
+        storage.setAttributes([.font: isHeader ? typography.bodyEmphasized : typography.body,
+                               .foregroundColor: Theme.NS.label], range: whole)
+        for span in MarkdownParser.parse(guarded).spans.sorted(by: { $0.depth < $1.depth })
+        where span.kind.revealScope == .innermostInline {
+            applyContentStyle(storage, span: span, in: whole)
+            if span.kind == .inlineCode {
+                storage.addAttribute(.backgroundColor, value: Theme.NS.fillQuaternary, range: span.content)
+            }
+            applyMarkers(storage, span: span, revealed: false)
+        }
+        var hidden: [NSRange] = [NSRange(location: 0, length: 2)]
+        storage.enumerateAttribute(.foveaMasked, in: whole) { value, range, _ in
+            if value != nil { hidden.append(range) }
+        }
+        for range in hidden.reversed() { storage.deleteCharacters(in: range) }
+        // `<br>` is the only way to break a line inside a cell.
+        while true {
+            let tag = storage.mutableString.range(of: "<br ?/?>", options: [.regularExpression, .caseInsensitive])
+            guard tag.location != NSNotFound else { break }
+            storage.replaceCharacters(in: tag, with: "\n")
+        }
+        storage.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: storage.length))
+        return NSAttributedString(attributedString: storage)
     }
 
     /// The table as written: `|` characters and whitespace visible, delimiter
@@ -410,25 +516,32 @@ struct MarkdownRenderer {
     /// gave up on came back as ragged text, which is harder to read than the
     /// source the author actually typed. A monospaced face restores the
     /// alignment they wrote it with, and says the same thing source mode says.
-    private func showTableSource(_ storage: NSTextStorage, table: MarkdownTable) {
-        let whole = NSRange(location: table.rows.first?.line.location ?? table.delimiter.location,
-                            length: 0)
-        let end = max(table.delimiter.upperBound, table.rows.last?.line.upperBound ?? 0)
-        let block = NSRange(location: whole.location, length: max(0, end - whole.location))
-        if block.length > 0, block.upperBound <= storage.length {
-            storage.addAttribute(.font, value: typography.codeBlock, range: block)
+    ///
+    /// Everything comes back, the `**` and the addresses inside the cells
+    /// included: hidden, they kept the width of the fixed-pitch font and left
+    /// unexplained holes in the row.
+    private func showTableSource(_ storage: NSTextStorage, span: SyntaxSpan, table: MarkdownTable) {
+        for line in [table.delimiter] + table.rows.map(\.line) where line.upperBound <= storage.length {
+            var hidden: [NSRange] = []
+            storage.enumerateAttribute(.foveaMasked, in: line) { value, range, _ in
+                if value != nil { hidden.append(range) }
+            }
+            storage.addAttribute(.font, value: typography.codeBlock, range: line)
+            storage.removeAttribute(.foveaWrapped, range: line)
+            for range in hidden {
+                MarkerMask.reveal(in: storage, range: range, font: typography.codeBlock)
+            }
         }
-
         for marker in table.markerRanges where marker.upperBound <= storage.length {
             MarkerMask.reveal(in: storage, range: marker, font: typography.codeBlock)
         }
         // Line wrapping is **restored**: the pipe-delimited source is wider
         // than the grid it replaces, and clipping it would hide from the author
         // half of what they're editing.
-        applyRowStyles(storage, table: table, clipping: false, reducedRuleLine: false)
+        applyRowStyles(storage, table: table, span: span, clipping: false, reducedRuleLine: false)
     }
 
-    private func layOutTable(_ storage: NSTextStorage, table: MarkdownTable, layout: TableLayout) {
+    private func layOutTable(_ storage: NSTextStorage, table: MarkdownTable, span: SyntaxSpan, layout: TableLayout) {
         // 1. Everything that's syntax disappears first, at zero width. The
         //    useful advances will be rewritten right after; the ones that
         //    aren't — a right-edge `|` — must stay at zero.
@@ -437,7 +550,7 @@ struct MarkdownRenderer {
         }
 
         // 2. Row heights, including the — reduced — delimiter row height.
-        applyRowStyles(storage, table: table, clipping: true, reducedRuleLine: true)
+        applyRowStyles(storage, table: table, span: span, clipping: true, reducedRuleLine: true)
 
         // 3. Each `|` receives the advance that leads to the start of its cell. The
         //    geometry comes from `TableLayout`, which the decoration layer also
@@ -476,6 +589,12 @@ struct MarkdownRenderer {
                     MarkerMask.hide(in: storage, range: row.pipes[pipeIndex],
                                     advance: origin + offset - pen)
                     pen = origin + offset
+                } else if pipeIndex < 0 {
+                    // `a | b`, with no border: there is no `|` to carry the
+                    // first cell to its column, so the row is indented by
+                    // that much. It used to sit on the grid's left edge.
+                    indentFirstCell(storage, row: row, by: origin + offset)
+                    pen = origin + offset
                 }
                 pen += own
             }
@@ -485,22 +604,33 @@ struct MarkdownRenderer {
         }
     }
 
+    private func indentFirstCell(_ storage: NSTextStorage, row: MarkdownTable.Row, by offset: CGFloat) {
+        let range = paragraph(of: row.line, in: storage)
+        guard range.length > 0, let current = storage.attribute(.paragraphStyle, at: range.location,
+                                                                effectiveRange: nil) as? NSParagraphStyle
+        else { return }
+        let style = NSMutableParagraphStyle()
+        style.setParagraphStyle(current)
+        style.firstLineHeadIndent += offset
+        storage.addAttribute(.paragraphStyle, value: style, range: range)
+    }
+
     /// The paragraph styles of the table's rows.
     ///
     /// The space above the block goes only on the **first** line. Applied over
     /// the entire range, as it originally was, it applied to every source
     /// line — that is, every row — and the table read as
     /// airy as a sequence of paragraphs.
-    private func applyRowStyles(_ storage: NSTextStorage, table: MarkdownTable,
+    private func applyRowStyles(_ storage: NSTextStorage, table: MarkdownTable, span: SyntaxSpan,
                                 clipping: Bool, reducedRuleLine: Bool) {
         for (index, row) in table.rows.enumerated() {
-            let style = tableParagraphStyle(clipping: clipping)
+            let style = tableParagraphStyle(clipping: clipping, indent: typography.indent(for: span))
             if index == 0 { style.paragraphSpacingBefore = (typography.bodySize * 0.6).rounded() }
             storage.addAttribute(.paragraphStyle, value: style,
                                  range: paragraph(of: row.line, in: storage))
         }
 
-        let ruleStyle = tableParagraphStyle(clipping: clipping)
+        let ruleStyle = tableParagraphStyle(clipping: clipping, indent: typography.indent(for: span))
         if reducedRuleLine {
             // The line shows nothing: its height is that of the rule it
             // carries, not that of an empty row.
@@ -543,13 +673,10 @@ struct MarkdownRenderer {
     ///
     /// A paragraph style applied to the line without its `\n` leaves TextKit
     /// reading the style of the next character instead: the reduced height wouldn't take effect.
+    /// And it starts at the paragraph's first character, before anything a
+    /// quote or an item puts in front of the row: that is the one it reads.
     private func paragraph(of line: NSRange, in storage: NSTextStorage) -> NSRange {
-        var range = line
-        if range.upperBound < storage.length,
-           storage.mutableString.character(at: range.upperBound) == 10 {
-            range.length += 1
-        }
-        return NSRange(location: range.location, length: min(range.length, storage.length - range.location))
+        storage.mutableString.lineRange(for: clamp(line, to: storage.length))
     }
 
     /// Tightened line spacing: a table is a grid, not prose.
@@ -558,8 +685,10 @@ struct MarkdownRenderer {
     ///   then never wrap — the width calculation guarantees that it
     ///   fits, and wrapping would shift every row below it. In source,
     ///   on the contrary, wrapping is what makes the block readable.
-    private func tableParagraphStyle(clipping: Bool) -> NSMutableParagraphStyle {
+    private func tableParagraphStyle(clipping: Bool, indent: CGFloat) -> NSMutableParagraphStyle {
         let style = typography.paragraphStyle()
+        style.firstLineHeadIndent = indent
+        style.headIndent = indent
         // Tighter than prose, but not so tight that the text touches
         // the rules: a cell needs air above and below it, otherwise
         // the grid reads like a table of figures.
@@ -637,10 +766,24 @@ struct MarkdownRenderer {
 
     // MARK: - Content style
 
-    private func applyContentStyle(_ storage: NSTextStorage, span: SyntaxSpan,
-                                   quoteOffset: CGFloat) {
+    /// - Parameter scope: the range being rendered. A quote or an item can
+    ///   reach past it, and re-applying its style over there would erase that
+    ///   of the blocks it contains.
+    private func applyContentStyle(_ storage: NSTextStorage, span: SyntaxSpan, in scope: NSRange) {
         let content = clamp(span.content, to: storage.length)
         let whole = clamp(span.range, to: storage.length)
+        /// The lines a range covers, whole: a paragraph takes its style from
+        /// its first character, which may belong to a block around this one.
+        func paragraphs(_ range: NSRange) -> NSRange {
+            NSIntersectionRange(storage.mutableString.lineRange(for: clamp(range, to: storage.length)), scope)
+        }
+        /// The base style, at the indent of the blocks around this construct.
+        func indentedStyle(adding extra: CGFloat = 0) -> NSMutableParagraphStyle {
+            let style = typography.paragraphStyle()
+            style.firstLineHeadIndent = typography.indent(for: span) + extra
+            style.headIndent = style.firstLineHeadIndent
+            return style
+        }
 
         switch span.kind {
         case .strong:
@@ -654,8 +797,15 @@ struct MarkdownRenderer {
                                    .strikethroughColor: Theme.NS.labelSecondary], range: content)
 
         case .inlineCode:
-            storage.addAttributes([.font: typography.inlineCode,
-                                   .backgroundColor: Theme.NS.fillQuaternary], range: content)
+            // The background is drawn (`EditorDecoration.Kind.inlineCode`): as
+            // an attribute it fills the whole line height, and stands well
+            // above the letters.
+            guard content.length > 0 else { break }
+            let around = storage.attribute(.font, at: content.location, effectiveRange: nil) as? NSFont
+            storage.addAttribute(.font, value: typography.inlineCode(in: around ?? typography.body), range: content)
+
+        case .escape, .linkDefinition, .inlineHTML, .htmlBlock:
+            applyLiteralStyle(storage, span: span, whole: whole)
 
         case .link(let destination):
             // Underlined and not colored: the only colored object allowed is
@@ -697,11 +847,11 @@ struct MarkdownRenderer {
                 markMissingInline(storage, span: span, source: source)
                 break
             }
-            let style = typography.paragraphStyle()
-            style.minimumLineHeight = reservedHeight(for: source)
+            let style = indentedStyle()
+            style.minimumLineHeight = reservedHeight(for: source, width: gridWidth - style.headIndent)
             style.lineHeightMultiple = 1
             style.paragraphSpacingBefore = typography.bodySize * 0.5
-            storage.addAttributes([.paragraphStyle: style], range: whole)
+            storage.addAttributes([.paragraphStyle: style], range: paragraphs(whole))
 
         case .footnoteReference:
             // The superscript applies only to the identifier: the brackets are
@@ -734,60 +884,42 @@ struct MarkdownRenderer {
             }
 
         case .heading(let level):
-            let style = typography.paragraphStyle()
+            let style = indentedStyle()
             style.paragraphSpacingBefore = typography.spacingBefore(headingLevel: level)
             // A level-1 or level-2 heading is closed by a rule (§2.4), and
             // the rule needs somewhere to be: the space below the line is
             // reserved here, and `DecorationPainter` draws into it.
             if level <= 2 { style.paragraphSpacing = typography.headingRuleSpacing }
-            storage.addAttributes([.font: typography.heading(level: level),
-                                   .paragraphStyle: style], range: whole)
+            storage.addAttribute(.font, value: typography.heading(level: level), range: whole)
+            storage.addAttribute(.paragraphStyle, value: style, range: paragraphs(whole))
 
         case .blockQuote:
-            // A quote inside a list item starts where the item's text
-            // starts, not at the margin: its indent **adds** to the item's,
-            // the same way an item inside a quote adds the quote's.
-            let style = typography.paragraphStyle()
-            let indent = quoteOffset + typography.quoteIndent
-            style.firstLineHeadIndent = indent
-            style.headIndent = indent
-            storage.addAttributes([.foregroundColor: Theme.NS.labelSecondary], range: whole)
-            // The paragraph style starts at the **line**, not at the `>`.
-            // cmark starts a nested quote at its marker, after the source
-            // indent; but a paragraph takes its style from its first
-            // character, and those leading spaces kept the item's style.
-            let line = storage.mutableString.lineRange(for: NSRange(location: whole.location, length: 0))
-            let layout = NSRange(location: min(line.location, whole.location),
-                                 length: whole.upperBound - min(line.location, whole.location))
-            storage.addAttributes([.paragraphStyle: style], range: layout)
-
-        case .taskItem(_, let checked) where checked:
-            // A done task is dimmed. That's the only information a task
-            // list needs to give at a glance — what's left — and
-            // the checked box alone doesn't give it: it reads item by item.
-            // Dimming, not strikethrough: strikethrough already has a meaning in markdown,
-            // and using it here would make `~~text~~` unreadable inside a task.
-            let style = typography.paragraphStyle()
-            let indent = typography.itemIndent(for: span)
-            style.firstLineHeadIndent = indent
-            style.headIndent = indent
-            let body = clamp(span.layoutRange, to: storage.length)
-            storage.addAttributes([.paragraphStyle: style,
-                                   .foregroundColor: Theme.NS.labelSecondary], range: body)
-            hideContinuationIndents(storage, item: span)
+            // Its indent **adds** to that of the blocks around it.
+            storage.addAttribute(.foregroundColor, value: Theme.NS.labelSecondary,
+                                 range: NSIntersectionRange(whole, scope))
+            storage.addAttribute(.paragraphStyle, value: indentedStyle(), range: paragraphs(whole))
 
         case .listItem, .taskItem:
             // `firstLineHeadIndent` **and** `headIndent`. The second alone
             // only shifts continuation lines: the first would stay
             // stuck to the margin, and the bullet, drawn to its left, would land at
             // a negative x-coordinate — outside the view, in other words.
-            let style = typography.paragraphStyle()
-            let indent = typography.itemIndent(for: span)
-            style.firstLineHeadIndent = indent
-            style.headIndent = indent
-            storage.addAttributes([.paragraphStyle: style],
-                                  range: clamp(span.layoutRange, to: storage.length))
-            hideContinuationIndents(storage, item: span)
+            let lines = paragraphs(span.layoutRange)
+            storage.addAttribute(.paragraphStyle, value: indentedStyle(), range: lines)
+
+            // A done task is dimmed. That's the only information a task
+            // list needs to give at a glance — what's left — and
+            // the checked box alone doesn't give it: it reads item by item.
+            // Dimming, not strikethrough: strikethrough already has a meaning in markdown,
+            // and using it here would make `~~text~~` unreadable inside a task.
+            //
+            // A task still to do under a done one says so itself: it used to
+            // inherit the dimming, and disappear from the list of what's left.
+            if case .taskItem(_, let checked) = span.kind {
+                storage.addAttribute(.foregroundColor,
+                                     value: checked || span.quoteLevel > 0 ? Theme.NS.labelSecondary : Theme.NS.label,
+                                     range: lines)
+            }
 
         case .thematicBreak:
             // Rendered as a rule rather than text: the whole line is a
@@ -800,12 +932,13 @@ struct MarkdownRenderer {
             // produces a jagged fringe that stops at the last character of each
             // line. The background is drawn by `DecorationPainter`, as a single
             // rounded rectangle that covers the whole column.
-            let style = typography.paragraphStyle()
+            let style = indentedStyle(adding: typography.codeBlockIndent)
             style.lineHeightMultiple = 1.25
-            style.firstLineHeadIndent = typography.codeBlockIndent
-            style.headIndent = typography.codeBlockIndent
-            storage.addAttributes([.font: typography.codeBlock,
-                                   .paragraphStyle: style], range: whole)
+            // The same air on the right: a long line used to run up to the
+            // very edge of the background.
+            style.tailIndent = -typography.codeBlockIndent
+            storage.addAttribute(.font, value: typography.codeBlock, range: whole)
+            storage.addAttribute(.paragraphStyle, value: style, range: paragraphs(whole))
             highlightCode(storage, content: content, language: language)
 
         case .frontMatter:
@@ -819,7 +952,8 @@ struct MarkdownRenderer {
             // columns are now measured and then placed via kerning
             // (`TableLayout`), which no longer needs a fixed-pitch font.
             storage.addAttributes([.font: typography.body,
-                                   .paragraphStyle: tableParagraphStyle(clipping: false)],
+                                   .paragraphStyle: tableParagraphStyle(clipping: false,
+                                                                        indent: typography.indent(for: span))],
                                   range: whole)
 
             // The header in bold. It stays bold under the caret too: it's the
@@ -836,13 +970,34 @@ struct MarkdownRenderer {
         }
     }
 
+    /// What is shown as it was written: raw HTML, link definitions.
+    ///
+    /// Muted, in the fixed-pitch font for HTML (§2.4). It used to come out in
+    /// the body font at full strength: the first screen of most READMEs read
+    /// as a page of text made of tags.
+    private func applyLiteralStyle(_ storage: NSTextStorage, span: SyntaxSpan, whole: NSRange) {
+        switch span.kind {
+        case .htmlBlock, .inlineHTML:
+            storage.addAttributes([.font: typography.codeBlock,
+                                   .foregroundColor: Theme.NS.labelSecondary], range: whole)
+        case .linkDefinition:
+            storage.addAttribute(.foregroundColor, value: Theme.NS.labelSecondary, range: whole)
+        default:
+            break
+        }
+    }
+
     /// Height to reserve for an image, including the missing-image frame.
-    private func reservedHeight(for source: String) -> CGFloat {
+    ///
+    /// - Parameter width: the room it is drawn in, the same one
+    ///   `DecorationPainter` receives. Reserved for one width and drawn at
+    ///   another, a printed image covered the lines under it.
+    private func reservedHeight(for source: String, width: CGFloat) -> CGFloat {
         switch ImageStore.shared.entry(for: source, relativeTo: documentURL) {
         case .loaded(let image, _):
-            ImageStore.displaySize(of: image, columnWidth: typography.columnWidth).height
+            ImageStore.displaySize(of: image, columnWidth: width).height
         case .oversized(let thumbnail, _):
-            thumbnail.map { ImageStore.displaySize(of: $0, columnWidth: typography.columnWidth).height }
+            thumbnail.map { ImageStore.displaySize(of: $0, columnWidth: width).height }
                 ?? ImageStore.missingPlaceholderHeight
         case .missing:
             ImageStore.missingPlaceholderHeight
@@ -899,8 +1054,6 @@ struct MarkdownRenderer {
         return NSRange(location: location, length: max(0, min(range.length, length - location)))
     }
 
-    /// Application order: blocks before inline, outermost before
-    /// innermost.
     /// Flags an inline image that leads nowhere.
     ///
     /// A missing block image gets its "Image not found" frame (§6):
@@ -918,8 +1071,22 @@ struct MarkdownRenderer {
     /// height, and placing the caret on the line brings the path back in clear text.
     private func markMissingInline(_ storage: NSTextStorage, span: SyntaxSpan, source: String) {
         let content = clamp(span.content, to: storage.length)
-        guard content.length > 0,
-              case .missing = ImageStore.shared.entry(for: source, relativeTo: documentURL) else { return }
+        guard content.length > 0 else { return }
+        // On the network, not missing: the text leads to it, like a link.
+        if ImageStore.isRemote(source) {
+            var attributes: [NSAttributedString.Key: Any] = [
+                .foregroundColor: Theme.NS.labelSecondary,
+                .underlineStyle: NSUnderlineStyle.single.rawValue,
+                .underlineColor: Theme.NS.labelTertiary,
+                .toolTip: source,
+            ]
+            // Inside `[![badge](…)](…)`, the link keeps its own address.
+            if storage.attribute(.link, at: content.location, effectiveRange: nil) == nil,
+               let url = URL(string: source) { attributes[.link] = url }
+            storage.addAttributes(attributes, range: content)
+            return
+        }
+        guard case .missing = ImageStore.shared.entry(for: source, relativeTo: documentURL) else { return }
         storage.addAttributes([
             .foregroundColor: Theme.NS.labelTertiary,
             .underlineStyle: NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue,
@@ -927,48 +1094,14 @@ struct MarkdownRenderer {
         ], range: content)
     }
 
-    /// Erases the source indentation of an item's continuation lines.
-    ///
-    /// The two spaces in `  lines.` are syntax: they're what keeps
-    /// the sentence **inside** the bullet. Rendered as is, they added to the indent
-    /// that `headIndent` just applied, and the continuation landed one notch further
-    /// right than the first line instead of directly below it. Masked, the two
-    /// align down to the point.
-    ///
-    /// The first line is left intact: its own indentation belongs
-    /// to the marker, which the reveal rule must be able to bring back (§2.2).
-    private func hideContinuationIndents(_ storage: NSTextStorage, item: SyntaxSpan) {
-        guard let block = item.blockRange else { return }
-        let text = storage.mutableString
-        let end = min(block.upperBound, storage.length)
-        var cursor = min(item.range.upperBound, end)
-        // Cross the `\n` that closes the first line, otherwise the loop
-        // would start by masking the marker itself.
-        if cursor < end, text.character(at: cursor) == 10 { cursor += 1 }
-
-        while cursor < end {
-            let line = text.lineRange(for: NSRange(location: cursor, length: 0))
-            cursor = max(line.upperBound, cursor + 1)
-
-            var width = 0
-            while line.location + width < line.upperBound,
-                  text.character(at: line.location + width) == 32
-                    || text.character(at: line.location + width) == 9 { width += 1 }
-
-            // A fully blank line separates two paragraphs of an item:
-            // masking it would collapse its height and merge the two blocks together.
-            guard width > 0, line.location + width < storage.length,
-                  text.character(at: line.location + width) != 10 else { continue }
-            MarkerMask.hide(in: storage, range: NSRange(location: line.location, length: width))
-        }
-    }
-
+    /// Application order: blocks before inline, outermost before innermost.
+    /// **All** blocks by depth: a code block used to go before the list item
+    /// that contains it, whose layout then replaced its own.
     private func blockFirst(_ a: SyntaxSpan, _ b: SyntaxSpan) -> Bool {
         let rank = { (span: SyntaxSpan) -> Int in
             switch span.kind.revealScope {
-            case .wholeBlock: 0
-            case .wholeLine: 1
-            case .innermostInline: 2
+            case .wholeBlock, .wholeLine: 0
+            case .innermostInline: 1
             }
         }
         if rank(a) != rank(b) { return rank(a) < rank(b) }
