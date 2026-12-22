@@ -114,7 +114,9 @@ extension EditorDecoration {
                       revealed: Set<Int> = []) -> [EditorDecoration] {
         let text = storage.mutableString
         var decorations: [EditorDecoration] = []
+        var openItems = OpenListItems()
         for (index, span) in spans.enumerated() {
+            openItems.visit(span)
             let isRevealed = revealed.contains(index)
             switch span.kind {
             // The rules no longer disappear under the caret: neither does the grid.
@@ -123,9 +125,12 @@ extension EditorDecoration {
                 decorations.append(contentsOf: rules(for: table, in: storage, typography: typography,
                                                      availableWidth: availableWidth))
             case .blockQuote:
+                // Inside a list item, the bar moves with the quote's text:
+                // it sits where the item's text starts.
+                let offset = typography.enclosingItemIndent(of: span, in: openItems)
                 decorations.append(EditorDecoration(kind: .quoteBar,
                                                     range: span.range,
-                                                    indent: typography.quoteIndent))
+                                                    indent: offset + typography.quoteIndent))
 
             case .listItem(let marker) where !isRevealed:
                 decorations.append(EditorDecoration(
@@ -257,6 +262,15 @@ struct DecorationPainter {
     /// The document's location, to resolve relative image paths.
     var documentURL: URL?
 
+    /// The x a bullet or a number is hung from.
+    ///
+    /// Normally the item's text. But in `1. > Quote`, the quote pushes that
+    /// text one `quoteIndent` further right: the number stays with its item,
+    /// otherwise it lands on the quote's bar.
+    static func markerAnchor(textX: CGFloat, itemX: CGFloat) -> CGFloat {
+        min(textX, itemX)
+    }
+
     /// Draws the marks in the view, behind the text.
     ///
     /// - Parameter dirtyRect: in view coordinates. Off-screen marks
@@ -275,8 +289,13 @@ struct DecorationPainter {
             guard touches(decoration.range, onScreen) else { continue }
             guard let frame = boundingFrame(of: decoration.range, layout: layout, content: content,
                                             firstLineOnly: decoration.kind.sitsOnFirstLine) else { continue }
-            let placed = frame.offsetBy(dx: origin.x, dy: origin.y)
+            var placed = frame.offsetBy(dx: origin.x, dy: origin.y)
             guard placed.intersects(dirtyRect) else { continue }
+            if case .listMarker = decoration.kind {
+                let padding = view.textContainer?.lineFragmentPadding ?? 0
+                placed.origin.x = Self.markerAnchor(textX: placed.minX,
+                                                    itemX: origin.x + padding + decoration.indent)
+            }
             paint(decoration, at: placed, columnLeft: origin.x, columnWidth: columnWidth)
         }
     }
@@ -322,7 +341,11 @@ struct DecorationPainter {
             // doesn't: a list inside a quote pushes its items further right,
             // and a bar placed relative to them followed them — straight
             // under the bullets.
-            let bar = NSRect(x: columnLeft + (decoration.indent - 2) / 3,
+            //
+            // Inside a list item, the quote starts at the item's text, and the
+            // bar moves along with it: only the part of `indent` that belongs to
+            // the quote itself is split in thirds.
+            let bar = NSRect(x: columnLeft + typography.quoteBarX(indent: decoration.indent),
                              y: frame.minY + leading,
                              width: 2,
                              height: max(1, frame.height - leading))

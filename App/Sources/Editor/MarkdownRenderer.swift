@@ -56,13 +56,24 @@ struct MarkdownRenderer {
         // it by modifying it rather than being overwritten by it.
         let ordered = spans.indices.sorted { blockFirst(spans[$0], spans[$1]) }
 
+        // `ordered` isn't by position: what surrounds each quote is worked out
+        // beforehand, in one pass.
+        var openItems = OpenListItems()
+        var quoteOffsets: [Int: CGFloat] = [:]
+        for (index, span) in spans.enumerated() {
+            openItems.visit(span)
+            if case .blockQuote = span.kind, EditorController.touches(span.range, range) {
+                quoteOffsets[index] = typography.enclosingItemIndent(of: span, in: openItems)
+            }
+        }
+
         for index in ordered {
             let span = spans[index]
             // Bounds inclusive: see `EditorController.touches`. An empty edit
             // scope intersects nothing, and the fallback that used to fix this
             // case reprocessed the entire document.
             guard EditorController.touches(span.range, range) else { continue }
-            applyContentStyle(storage, span: span)
+            applyContentStyle(storage, span: span, quoteOffset: quoteOffsets[index] ?? 0)
         }
 
         // Masking comes last, on markers only: it must
@@ -626,7 +637,8 @@ struct MarkdownRenderer {
 
     // MARK: - Content style
 
-    private func applyContentStyle(_ storage: NSTextStorage, span: SyntaxSpan) {
+    private func applyContentStyle(_ storage: NSTextStorage, span: SyntaxSpan,
+                                   quoteOffset: CGFloat) {
         let content = clamp(span.content, to: storage.length)
         let whole = clamp(span.range, to: storage.length)
 
@@ -732,11 +744,22 @@ struct MarkdownRenderer {
                                    .paragraphStyle: style], range: whole)
 
         case .blockQuote:
+            // A quote inside a list item starts where the item's text
+            // starts, not at the margin: its indent **adds** to the item's,
+            // the same way an item inside a quote adds the quote's.
             let style = typography.paragraphStyle()
-            style.firstLineHeadIndent = typography.quoteIndent
-            style.headIndent = typography.quoteIndent
-            storage.addAttributes([.foregroundColor: Theme.NS.labelSecondary,
-                                   .paragraphStyle: style], range: whole)
+            let indent = quoteOffset + typography.quoteIndent
+            style.firstLineHeadIndent = indent
+            style.headIndent = indent
+            storage.addAttributes([.foregroundColor: Theme.NS.labelSecondary], range: whole)
+            // The paragraph style starts at the **line**, not at the `>`.
+            // cmark starts a nested quote at its marker, after the source
+            // indent; but a paragraph takes its style from its first
+            // character, and those leading spaces kept the item's style.
+            let line = storage.mutableString.lineRange(for: NSRange(location: whole.location, length: 0))
+            let layout = NSRange(location: min(line.location, whole.location),
+                                 length: whole.upperBound - min(line.location, whole.location))
+            storage.addAttributes([.paragraphStyle: style], range: layout)
 
         case .taskItem(_, let checked) where checked:
             // A done task is dimmed. That's the only information a task

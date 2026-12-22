@@ -98,12 +98,31 @@ struct EditorTypography: Equatable {
         listIndent(level: SyntaxSpan.listLevel(forDepth: span.depth)) + quoteIndent * CGFloat(span.quoteLevel)
     }
 
+    /// Indentation of the list or task item a blockquote sits in, or 0
+    /// when the quote isn't inside any item.
+    ///
+    /// The innermost item wins, and it is the last one still open.
+    func enclosingItemIndent(of quote: SyntaxSpan, in open: OpenListItems) -> CGFloat {
+        open.innermost(around: quote).map(itemIndent(for:)) ?? 0
+    }
+
     /// Gap between the bullet and the text it introduces.
     var listMarkerGap: CGFloat { (bodySize * 0.45).rounded() }
 
     /// Indentation of a blockquote: room for its vertical bar, plus the
     /// breathing space needed between the bar and the text.
     var quoteIndent: CGFloat { (bodySize * 1.2).rounded() }
+
+    /// Where a quote starts, from the column's edge, for a quote whose text
+    /// is inset by `indent`: 0 at the top level, the item's text indent
+    /// inside a list item.
+    func quoteOrigin(indent: CGFloat) -> CGFloat { max(0, indent - quoteIndent) }
+
+    /// The x of a quote's bar, from the column's edge: a third of the way
+    /// into the quote's own indent, which leaves it air on both sides.
+    func quoteBarX(indent: CGFloat) -> CGFloat {
+        quoteOrigin(indent: indent) + (quoteIndent - 2) / 3
+    }
 
     var codeBlockIndent: CGFloat { (bodySize * 0.75).rounded() }
 
@@ -226,4 +245,31 @@ final class FontCache {
     }
 
     func clear() { cache.removeAll(keepingCapacity: true) }
+}
+
+/// The list and task items still open while walking spans sorted by position.
+///
+/// The decorations are rebuilt on every keystroke: searching the whole
+/// document for the item around each quote took the cycle past its budget.
+/// Carried along the walk, the answer is only ever a few items away.
+struct OpenListItems {
+    private var items: [SyntaxSpan] = []
+
+    /// To be called on every span, in order.
+    mutating func visit(_ span: SyntaxSpan) {
+        switch span.kind {
+        case .listItem, .taskItem:
+            // An item as deep as this one, or deeper, ended before it.
+            while let last = items.last, last.depth >= span.depth { items.removeLast() }
+            items.append(span)
+        default:
+            break
+        }
+    }
+
+    func innermost(around quote: SyntaxSpan) -> SyntaxSpan? {
+        items.last { item in
+            item.depth < quote.depth && NSLocationInRange(quote.range.location, item.layoutRange)
+        }
+    }
 }
