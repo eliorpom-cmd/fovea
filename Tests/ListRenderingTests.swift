@@ -197,6 +197,42 @@ final class ListRenderingTests: XCTestCase {
                        "The bar moves right by exactly the item's text indent")
     }
 
+    func testAMarkerStaysLeftOfTheBarOfAQuoteOnItsOwnLine() throws {
+        // `1. > Quoted`: the number followed the quote's text to the right and
+        // was drawn across the bar. Checked on the painted pixels.
+        let typography = EditorTypography.default
+        let source = "1. > Quoted\n"
+        let view = try render(source)
+        let marker = try XCTUnwrap(EditorDecoration.build(from: MarkdownParser.parse(source).spans,
+                                                          in: try XCTUnwrap(view.textStorage),
+                                                          typography: typography)
+            .first { if case .listMarker = $0.kind { true } else { false } })
+        let bar = try quoteBar(in: source)
+
+        let ink = try XCTUnwrap(inkRange(of: marker, in: view), "The number is drawn")
+        let barX = view.textContainerOrigin.x + typography.quoteBarX(indent: bar.indent)
+        XCTAssertLessThan(ink.upperBound, barX, "The number ends before the bar starts")
+    }
+
+    /// The horizontal extent, in view coordinates, of what one mark paints.
+    private func inkRange(of decoration: EditorDecoration, in view: EditorTextView) throws -> ClosedRange<CGFloat>? {
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 300, pixelsHigh: 100, bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: rep))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        DecorationPainter(typography: .default, documentURL: nil)
+            .draw([decoration], in: view, dirtyRect: NSRect(x: 0, y: 0, width: 300, height: 100))
+        NSGraphicsContext.restoreGraphicsState()
+        let inked = (0..<300).filter { x in
+            (0..<100).contains { y in (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.05 }
+        }
+        guard let first = inked.first, let last = inked.last else { return nil }
+        return CGFloat(first)...CGFloat(last + 1)
+    }
+
     private func quoteStyle(in source: String, at line: String) throws -> NSParagraphStyle {
         let view = try render(source)
         let storage = try XCTUnwrap(view.textStorage)

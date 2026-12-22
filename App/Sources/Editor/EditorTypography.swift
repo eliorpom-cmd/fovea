@@ -101,21 +101,9 @@ struct EditorTypography: Equatable {
     /// Indentation of the list or task item a blockquote sits in, or 0
     /// when the quote isn't inside any item.
     ///
-    /// The innermost item wins: it is the one with the greatest depth
-    /// among those that are shallower than the quote and whose block
-    /// contains its start.
-    func enclosingItemIndent(of quote: SyntaxSpan, among spans: [SyntaxSpan]) -> CGFloat {
-        var enclosing: SyntaxSpan?
-        for span in spans where span.depth < quote.depth {
-            switch span.kind {
-            case .listItem, .taskItem:
-                guard NSLocationInRange(quote.range.location, span.layoutRange) else { continue }
-                if span.depth > (enclosing?.depth ?? -1) { enclosing = span }
-            default:
-                continue
-            }
-        }
-        return enclosing.map(itemIndent(for:)) ?? 0
+    /// The innermost item wins, and it is the last one still open.
+    func enclosingItemIndent(of quote: SyntaxSpan, in open: OpenListItems) -> CGFloat {
+        open.innermost(around: quote).map(itemIndent(for:)) ?? 0
     }
 
     /// Gap between the bullet and the text it introduces.
@@ -257,4 +245,31 @@ final class FontCache {
     }
 
     func clear() { cache.removeAll(keepingCapacity: true) }
+}
+
+/// The list and task items still open while walking spans sorted by position.
+///
+/// The decorations are rebuilt on every keystroke: searching the whole
+/// document for the item around each quote took the cycle past its budget.
+/// Carried along the walk, the answer is only ever a few items away.
+struct OpenListItems {
+    private var items: [SyntaxSpan] = []
+
+    /// To be called on every span, in order.
+    mutating func visit(_ span: SyntaxSpan) {
+        switch span.kind {
+        case .listItem, .taskItem:
+            // An item as deep as this one, or deeper, ended before it.
+            while let last = items.last, last.depth >= span.depth { items.removeLast() }
+            items.append(span)
+        default:
+            break
+        }
+    }
+
+    func innermost(around quote: SyntaxSpan) -> SyntaxSpan? {
+        items.last { item in
+            item.depth < quote.depth && NSLocationInRange(quote.range.location, item.layoutRange)
+        }
+    }
 }

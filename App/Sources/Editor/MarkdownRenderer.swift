@@ -56,13 +56,24 @@ struct MarkdownRenderer {
         // it by modifying it rather than being overwritten by it.
         let ordered = spans.indices.sorted { blockFirst(spans[$0], spans[$1]) }
 
+        // `ordered` isn't by position: what surrounds each quote is worked out
+        // beforehand, in one pass.
+        var openItems = OpenListItems()
+        var quoteOffsets: [Int: CGFloat] = [:]
+        for (index, span) in spans.enumerated() {
+            openItems.visit(span)
+            if case .blockQuote = span.kind, EditorController.touches(span.range, range) {
+                quoteOffsets[index] = typography.enclosingItemIndent(of: span, in: openItems)
+            }
+        }
+
         for index in ordered {
             let span = spans[index]
             // Bounds inclusive: see `EditorController.touches`. An empty edit
             // scope intersects nothing, and the fallback that used to fix this
             // case reprocessed the entire document.
             guard EditorController.touches(span.range, range) else { continue }
-            applyContentStyle(storage, span: span, among: spans)
+            applyContentStyle(storage, span: span, quoteOffset: quoteOffsets[index] ?? 0)
         }
 
         // Masking comes last, on markers only: it must
@@ -627,7 +638,7 @@ struct MarkdownRenderer {
     // MARK: - Content style
 
     private func applyContentStyle(_ storage: NSTextStorage, span: SyntaxSpan,
-                                   among spans: [SyntaxSpan]) {
+                                   quoteOffset: CGFloat) {
         let content = clamp(span.content, to: storage.length)
         let whole = clamp(span.range, to: storage.length)
 
@@ -737,7 +748,7 @@ struct MarkdownRenderer {
             // starts, not at the margin: its indent **adds** to the item's,
             // the same way an item inside a quote adds the quote's.
             let style = typography.paragraphStyle()
-            let indent = typography.enclosingItemIndent(of: span, among: spans) + typography.quoteIndent
+            let indent = quoteOffset + typography.quoteIndent
             style.firstLineHeadIndent = indent
             style.headIndent = indent
             storage.addAttributes([.foregroundColor: Theme.NS.labelSecondary], range: whole)
