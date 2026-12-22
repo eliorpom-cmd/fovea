@@ -171,15 +171,15 @@ struct WrappedTable {
         guard let column = columnOrigins.indices.first(where: {
             frame(ofColumn: $0, inRow: row).contains(point)
         }) else { return nil }
-        let frame = frame(ofColumn: column, inRow: row)
+        let cell = frame(ofColumn: column, inRow: row)
         let storage = NSTextStorage(attributedString: rows[row].cells[column])
         let layout = NSLayoutManager()
-        let container = NSTextContainer(size: NSSize(width: frame.width, height: .greatestFiniteMagnitude))
+        let container = NSTextContainer(size: NSSize(width: cell.width, height: .greatestFiniteMagnitude))
         container.lineFragmentPadding = 0
         layout.addTextContainer(container)
         storage.addLayoutManager(layout)
         layout.ensureLayout(for: container)
-        let local = NSPoint(x: point.x - frame.minX, y: point.y - frame.minY)
+        let local = NSPoint(x: point.x - cell.minX, y: point.y - cell.minY)
         let glyph = layout.glyphIndex(for: local, in: container)
         guard storage.length > 0,
               layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container).contains(local)
