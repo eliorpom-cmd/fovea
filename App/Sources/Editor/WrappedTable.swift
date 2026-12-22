@@ -57,12 +57,13 @@ struct WrappedTable {
             }
         }
 
-        let gutter = (typography.bodySize * 1.25).rounded()
+        let gutter = typography.bodySize.rounded()
         let room = available - gutter * CGFloat(table.columnCount)
         let natural = (0..<table.columnCount).map { column in
             cells.map { $0[column].size().width.rounded(.up) + 1 }.max() ?? 0
         }
-        guard let widths = share(room, between: natural, atLeast: typography.bodySize * 3) else {
+        let words = (0..<table.columnCount).map { column in cells.map { longestWord(in: $0[column]) }.max() ?? 0 }
+        guard let widths = share(room, between: natural, words: words, atLeast: typography.bodySize * 3) else {
             Cache.shared.store(nil, for: key)
             return nil
         }
@@ -85,28 +86,78 @@ struct WrappedTable {
         return result
     }
 
-    /// Splits the room between the columns: the ones that fit in an equal
-    /// share keep their natural width, the others divide what is left.
-    static func share(_ room: CGFloat, between natural: [CGFloat], atLeast minimum: CGFloat) -> [CGFloat]? {
-        var widths = natural
-        var open = Set(natural.indices)
-        var left = room
-        while !open.isEmpty {
-            let equal = left / CGFloat(open.count)
-            let fitting = open.filter { natural[$0] <= equal }
-            guard fitting.isEmpty else {
-                for column in fitting { left -= natural[column] }
-                open.subtract(fitting)
-                continue
+    /// Splits the room between the columns.
+    ///
+    /// Every column first gets its longest word, so that none is cut in two.
+    /// What is left goes to those that would still wrap, more to the longer
+    /// ones — but by the square root of what they lack: in proportion, a
+    /// single cell with a paragraph in it took everything, and in equal parts,
+    /// it came out as a ribbon twenty lines tall beside empty columns.
+    static func share(_ room: CGFloat, between natural: [CGFloat], words: [CGFloat],
+                      atLeast minimum: CGFloat) -> [CGFloat]? {
+        guard !natural.isEmpty, room / CGFloat(natural.count) >= minimum else { return nil }
+        // An address is one word: it can be cut, or it would starve the rest.
+        let cap = room / CGFloat(natural.count) * 1.8
+        var widths = zip(natural, words).map { min($0, max(minimum, min($1, cap))) }
+        let taken = widths.reduce(0, +)
+        if taken > room { return levelled(widths, to: room) }
+
+        var left = room - taken
+        while left > 1 {
+            let lacking = zip(natural, widths).map { max(0, $0 - $1).squareRoot() }
+            let total = lacking.reduce(0, +)
+            guard total > 0 else {
+                // Everything fits: the rest goes to the columns equally, as in
+                // a grid that didn't need wrapping.
+                return widths.map { ($0 + left / CGFloat(widths.count)).rounded(.down) }
             }
-            guard equal >= minimum else { return nil }
-            for column in open { widths[column] = equal.rounded(.down) }
-            return widths
+            var given: CGFloat = 0
+            for column in widths.indices {
+                let part = min(natural[column] - widths[column], left * lacking[column] / total)
+                guard part > 0 else { continue }
+                widths[column] += part
+                given += part
+            }
+            left -= given
+            guard given > 0.5 else { break }
         }
-        // Everything fits: what is left goes to the columns equally, as it
-        // does in a grid that didn't need wrapping.
-        let extra = (left / CGFloat(max(1, natural.count))).rounded(.down)
-        return widths.map { $0 + max(0, extra) }
+        return widths.map { $0.rounded(.down) }
+    }
+
+    /// Takes what is missing from the widest columns only: shrinking all of
+    /// them alike would cut words in columns that had just enough.
+    private static func levelled(_ widths: [CGFloat], to room: CGFloat) -> [CGFloat] {
+        var level = room / CGFloat(widths.count)
+        for _ in widths {
+            let narrow = widths.filter { $0 <= level }
+            let wide = widths.count - narrow.count
+            guard wide > 0 else { break }
+            level = (room - narrow.reduce(0, +)) / CGFloat(wide)
+        }
+        return widths.map { min($0, level).rounded(.down) }
+    }
+
+    /// A space a line can end on. The system never cuts after an opening
+    /// quote nor before a closing one, spaces or not: `« word »` is one piece.
+    private static func isBreak(in text: NSString, at index: Int) -> Bool {
+        let unit = text.character(at: index)
+        guard unit == 32 else { return unit == 9 || unit == 10 }
+        if index > 0, "«(".utf16.contains(text.character(at: index - 1)) { return false }
+        return index + 1 >= text.length || !"»?!:;".utf16.contains(text.character(at: index + 1))
+    }
+
+    private static func longestWord(in cell: NSAttributedString) -> CGFloat {
+        var longest: CGFloat = 0
+        let text = cell.string as NSString
+        var start = 0
+        for index in 0...text.length where index == text.length || isBreak(in: text, at: index) {
+            if index > start {
+                let word = cell.attributedSubstring(from: NSRange(location: start, length: index - start))
+                longest = max(longest, word.size().width.rounded(.up) + 1)
+            }
+            start = index + 1
+        }
+        return longest
     }
 
     /// Where a cell's text goes, from the top left corner of its row.

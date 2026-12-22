@@ -143,4 +143,40 @@ final class PrintingTests: XCTestCase {
         XCTAssertEqual(size.height, a4.height, accuracy: 1)
         XCTAssertTrue(pdf.string?.contains("Item 40") == true, "The last item made it to paper")
     }
+
+    /// Every line that starts with a hidden marker was cut where the page
+    /// ended: the first characters are a hundredth of a point tall.
+    func testAPageBreakNeverCutsAHeadingNorAnImage() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("fovea-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let image = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 300, pixelsHigh: 200, bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        try XCTUnwrap(image.representation(using: .png, properties: [:]))
+            .write(to: folder.appendingPathComponent("a.png"))
+
+        let source = "# A heading\n\n**Bold** first.\n\n![pic](a.png)\n\nlast"
+        let view = DocumentPrinting.renderedView(for: source, documentURL: folder.appendingPathComponent("doc.md"),
+                                                 typography: .default, width: 480)
+        let page = PrintedPage(text: view)
+        let layout = try XCTUnwrap(view.textLayoutManager)
+        var checked = 0
+        layout.enumerateTextLayoutFragments(from: layout.documentRange.location, options: [.ensuresLayout]) { fragment in
+            guard let line = fragment.textLineFragments.first, line.characterRange.length > 1 else { return true }
+            // Through the lower half, where the letters are.
+            let frame = fragment.layoutFragmentFrame
+            let bounds = line.typographicBounds.offsetBy(dx: frame.minX, dy: frame.minY + view.textContainerOrigin.y)
+            let aimed = bounds.maxY - 6
+            var chosen: CGFloat = 0
+            page.adjustPageHeightNew(&chosen, top: 0, bottom: aimed, limit: 0)
+            XCTAssertLessThan(chosen, aimed, "The break must move above the line")
+            if frame.height > 150 {
+                XCTAssertLessThanOrEqual(chosen, bounds.minY + 1, "Above the whole image, not through it")
+                checked += 1
+            }
+            return true
+        }
+        XCTAssertEqual(checked, 1, "The image was on the page, with its room")
+    }
 }

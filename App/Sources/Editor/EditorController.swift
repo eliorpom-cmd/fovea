@@ -150,6 +150,10 @@ final class EditorController: NSObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(windowCameBack(_:)),
             name: NSWindow.didBecomeKeyNotification, object: nil)
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(didScroll(_:)),
+            name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
         for name in [Notification.Name.NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange] {
             NotificationCenter.default.addObserver(
                 self, selector: #selector(undoManagerDidFinish(_:)), name: name, object: nil)
@@ -335,6 +339,8 @@ final class EditorController: NSObject {
 
     /// The width at the last render, to know when tables need to be repositioned.
     private var lastRenderedColumnWidth: CGFloat = 0
+    /// The width of the window's content at the last layout.
+    private var lastLaidOutWidth: CGFloat = 0
 
     /// Repositions **only the tables and images**, at the current width.
     ///
@@ -605,6 +611,7 @@ final class EditorController: NSObject {
         let column = max(1, min(typography.columnWidth, available - margin * 2))
         let inset = max(0, (available - column) / 2)
         let relayout = { [self] in
+            lastLaidOutWidth = available
             textView.textContainerInset = NSSize(width: inset, height: Theme.Space.s64)
             container.size = NSSize(width: column, height: .greatestFiniteMagnitude)
             container.widthTracksTextView = false
@@ -635,6 +642,29 @@ final class EditorController: NSObject {
 
     private var isKeepingPosition = false
 
+    /// The line at the top of the window, as of the last scroll.
+    ///
+    /// Asking when the window changes size is too late: AppKit has resized the
+    /// view by then, and what is under the top edge is no longer what was
+    /// being read.
+    private var anchor: (character: Int, above: CGFloat)?
+
+    @objc private func didScroll(_ notification: Notification) {
+        guard !isKeepingPosition, scrollView.contentSize.width == lastLaidOutWidth else { return }
+        updateAnchor()
+    }
+
+    private func updateAnchor() {
+        let top = scrollView.documentVisibleRect.minY
+        // At the top, there is nothing above to push the text down.
+        guard top > Theme.Space.s64 else {
+            anchor = nil
+            return
+        }
+        let character = firstVisibleCharacter
+        anchor = (character, max(0, top - (lineTop(of: character) ?? top)))
+    }
+
     /// Runs a change that wraps the lines differently, and leaves the same
     /// text at the top of the window.
     ///
@@ -642,18 +672,14 @@ final class EditorController: NSObject {
     /// enlarging the font makes everything above longer, and the paragraph
     /// being read went off the bottom of the screen.
     private func keepingReadingPosition(_ change: () -> Void) {
-        let visible = scrollView.documentVisibleRect
-        // At the top, there is nothing above to push it.
-        guard !isKeepingPosition, visible.minY > Theme.Space.s64, visible.height > 1 else {
+        guard !isKeepingPosition, let anchor else {
             change()
             return
         }
         isKeepingPosition = true
-        defer { isKeepingPosition = false }
-        let character = firstVisibleCharacter
-        let above = lineTop(of: character).map { visible.minY - $0 } ?? 0
         change()
-        scroll(toCharacter: character, above: max(0, above))
+        scroll(toCharacter: anchor.character, above: anchor.above)
+        isKeepingPosition = false
     }
 
     private func lineTop(of character: Int) -> CGFloat? {
@@ -681,9 +707,17 @@ final class EditorController: NSObject {
         // clamp straight away landed a document reopened at its end about a
         // third of the way down. Scrolling by range grows the frame first.
         textView.scrollRangeToVisible(NSRange(location: index, length: 0))
-        guard let target = lineTop(of: index) else { return false }
-        let maximum = max(0, textView.frame.height - clip.bounds.height)
-        clip.setBoundsOrigin(NSPoint(x: clip.bounds.origin.x, y: min(max(0, target + above), maximum)))
+        // The heights of what hasn't been laid out are estimates. Going there
+        // lays some of it out, which moves the line: so it is aimed at again
+        // until it holds still.
+        for _ in 0..<6 {
+            textView.textLayoutManager?.textViewportLayoutController.layoutViewport()
+            guard let target = lineTop(of: index) else { return false }
+            let maximum = max(0, textView.frame.height - clip.bounds.height)
+            let y = min(max(0, target + above), maximum)
+            if abs(clip.bounds.origin.y - y) < 1 { break }
+            clip.setBoundsOrigin(NSPoint(x: clip.bounds.origin.x, y: y))
+        }
         scrollView.reflectScrolledClipView(clip)
         return true
     }
