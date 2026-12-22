@@ -112,6 +112,12 @@ final class RenderingRegressionTests: XCTestCase {
         XCTAssertNotEqual(color, Theme.NS.label)
     }
 
+    func testACommentIsDimmedToItsLastLine() {
+        let color: NSColor? = attribute(.foregroundColor, of: "-->", in: editor("<!-- one\n\ntwo\n-->\n\ntext"))
+        XCTAssertNotNil(color)
+        XCTAssertNotEqual(color, Theme.NS.label)
+    }
+
     // MARK: - Images
 
     /// An image is drawn the way up it is.

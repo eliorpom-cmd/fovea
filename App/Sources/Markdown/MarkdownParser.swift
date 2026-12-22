@@ -445,7 +445,18 @@ struct MarkdownParser {
         }
 
         private mutating func emitHTML(_ node: Markup, kind: SyntaxSpan.Kind, depth: Int) {
-            guard let full = range(of: node) else { return }
+            guard var full = range(of: node) else { return }
+            // cmark leaves the line that closes a comment, `-->`, out of the
+            // block's range, but not out of its text: the lines are counted
+            // there.
+            if let block = node as? HTMLBlock {
+                let raw = block.rawHTML.hasSuffix("\n") ? block.rawHTML.dropLast() : block.rawHTML[...]
+                var line = lineRange(at: full.location)
+                for byte in raw.utf8 where byte == 10 && NSMaxRange(line) < utf16.count {
+                    line = lineRange(at: NSMaxRange(line) + 1)
+                }
+                full.length = max(full.length, NSMaxRange(line) - full.location)
+            }
             verbatimRanges.append(full)
             if kind == .htmlBlock { hideIndents(of: node, keepingText: true) }
             spans.append(SyntaxSpan(kind: kind, range: full, markers: [], content: full, depth: depth,

@@ -44,7 +44,7 @@ source — see [BUILDING.md](docs/BUILDING.md).
 - Four settings in the View menu: appearance, body font, code font, and text
   size.
 - Installs itself as the system's default Markdown editor.
-- 311 tests, including performance budgets that fail when exceeded: 8 ms per
+- 313 tests, including performance budgets that fail when exceeded: 8 ms per
   keystroke at 10,000 words, 16 ms at 100,000, 500 ms to first display.
 
 ### Removed
