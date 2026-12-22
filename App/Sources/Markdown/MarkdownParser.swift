@@ -217,11 +217,20 @@ struct MarkdownParser {
         }
 
         private mutating func emitHeading(_ node: Heading, depth: Int) {
-            guard let full = range(of: node) else { return }
+            guard var full = range(of: node) else { return }
             // A `setext` heading (underlined with `===`) has no prefix: its
             // content starts at column 1. The complement is then empty at
             // the start and covers the underline row, which is correct.
             let inner = contentRange(of: node) ?? full
+            // cmark only knows such a heading is over once it reads the next
+            // line, and counts that one in when it isn't blank. It would be
+            // hidden along with the underline: a whole line of text gone from
+            // the screen.
+            let titleEnd = NSMaxRange(lineRange(at: NSMaxRange(inner)))
+            if titleEnd + 1 < NSMaxRange(full) {
+                let end = NSMaxRange(lineRange(at: titleEnd + 1))
+                full.length = min(NSMaxRange(full), end) - full.location
+            }
             hideIndents(of: node, keepingText: false)
             spans.append(SyntaxSpan(kind: .heading(level: node.level),
                                     range: full,
@@ -383,8 +392,14 @@ struct MarkdownParser {
             // character, and those leading spaces kept the parent's style.
             // A nested item with children of its own was drawn at its
             // parent's level, bullet included.
+            //
+            // And it stops at the last line written. cmark gives an item the
+            // blank lines after it or not depending on what comes next, which
+            // made one blank line jump sideways while typing above it.
+            var end = NSMaxRange(full)
+            while end > NSMaxRange(firstLine), utf16[end - 1] == 10 || isBlank(utf16[end - 1]) { end -= 1 }
             let block = NSRange(location: firstLine.location,
-                                length: max(0, NSMaxRange(full) - firstLine.location))
+                                length: max(0, end - firstLine.location))
             let outer = blockLine(firstLine).location
             containers.append(.item(width: max(1, bullet - outer),
                                     firstLine: firstLine.location,

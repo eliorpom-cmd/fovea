@@ -12,8 +12,8 @@ import AppKit
 /// The order in which the pasteboard is examined is the one from §2.5:
 ///
 /// 1. markdown → pasted as is;
-/// 2. HTML or RTF → converted;
-/// 3. an image → written next to the document and referenced;
+/// 2. code copied from an editor or a terminal → pasted as is;
+/// 3. HTML or RTF → converted;
 /// 4. plain text → inserted as is.
 @MainActor
 enum PasteConversion {
@@ -35,11 +35,25 @@ enum PasteConversion {
         //    the HTML itself — parsing HTML by hand would be an endless
         //    source of bugs.
         for type in [NSPasteboard.PasteboardType.html, .rtf, .rtfd] {
-            guard let data = pasteboard.data(forType: type),
-                  let rich = attributedString(from: data, type: type) else { continue }
+            guard let data = pasteboard.data(forType: type) else { continue }
+            if comesFromACodeEditor(data, type: type) { return nil }
+            guard let rich = attributedString(from: data, type: type) else { continue }
             return convert(rich)
         }
         return nil
+    }
+
+    /// A code editor puts HTML on the pasteboard too, to carry its colours.
+    ///
+    /// Everything in it is in fixed pitch, so a sentence copied from a file
+    /// came out between backticks, and three lines of notes as a block of
+    /// code. What it holds is text: its colours mean nothing here. A web
+    /// page's own code sits in a `<pre>` or a `<code>`, which these don't use.
+    static func comesFromACodeEditor(_ data: Data, type: NSPasteboard.PasteboardType) -> Bool {
+        guard type == .html else { return false }
+        let html = String(decoding: data.prefix(2000), as: UTF8.self).lowercased()
+        return html.contains("white-space: pre") && html.contains("font-family")
+            && !html.contains("<pre") && !html.contains("<code")
     }
 
     /// True if the text already carries markdown structure marks.

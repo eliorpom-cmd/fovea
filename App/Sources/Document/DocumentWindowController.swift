@@ -182,39 +182,12 @@ final class DocumentWindowController: NSWindowController {
             hasRestoredPosition = editor.documentURL != nil
             return
         }
-        let clip = editor.scrollView.contentView
-        guard clip.bounds.height > 1,
-              let layout = editor.textView.textLayoutManager,
-              let content = editor.textView.textContentStorage,
-              let location = content.location(content.documentRange.location, offsetBy: index),
-              let fragment = layout.textLayoutFragment(for: location)
-        else { return }
-
-        hasRestoredPosition = true
-        let target = fragment.layoutFragmentFrame.minY + editor.textView.textContainerOrigin.y
-
-        // **`scrollRangeToVisible` first, and it is not redundant.**
-        //
-        // Setting the origin by hand is what puts the line at the *top* of
-        // the viewport rather than merely on screen. But the origin is
-        // clamped against `textView.frame.height`, and with TextKit 2 that
-        // height is one screenful until the layout catches up: computing the
-        // clamp straight away landed a document reopened at its end about a
-        // third of the way down. Scrolling by range grows the frame first.
-        editor.textView.scrollRangeToVisible(NSRange(location: index, length: 0))
-
-        let maximum = max(0, editor.textView.frame.height - clip.bounds.height)
-        clip.setBoundsOrigin(NSPoint(x: clip.bounds.origin.x, y: min(target, maximum)))
-        editor.scrollView.reflectScrolledClipView(clip)
+        hasRestoredPosition = editor.scroll(toCharacter: index)
     }
 
     /// The first character on screen, which is what "where I was" means.
     private func rememberReadingPosition() {
-        let visible = editor.scrollView.documentVisibleRect
-        let top = NSPoint(x: visible.minX + editor.textView.textContainerInset.width + 1,
-                          y: visible.minY + 1)
-        let index = editor.textView.characterIndexForInsertion(at: top)
-        ReadingPosition.remember(character: index, for: editor.documentURL)
+        ReadingPosition.remember(character: editor.firstVisibleCharacter, for: editor.documentURL)
     }
 
     override func windowDidLoad() {

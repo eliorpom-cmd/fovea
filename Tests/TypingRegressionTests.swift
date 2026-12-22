@@ -33,7 +33,7 @@ final class TypingRegressionTests: XCTestCase {
                                              selection: NSRange(location: 2, length: 0))
         XCTAssertEqual(edit?.range, NSRange(location: 0, length: 4))
         XCTAssertEqual(edit?.replacement, "```\n\n```")
-        XCTAssertEqual(edit?.caret, 4, "The caret goes inside the block, not after its fence")
+        XCTAssertEqual(edit?.caret, 3, "The caret stays on the fence, where the language is typed")
     }
 
     /// The complete gesture, in a real editor: three keystrokes, one block.
@@ -46,7 +46,7 @@ final class TypingRegressionTests: XCTestCase {
             controller.textView.insertText("`", replacementRange: NSRange(location: NSNotFound, length: 0))
         }
         XCTAssertEqual(controller.text, "```\n\n```")
-        XCTAssertEqual(controller.textView.selectedRange(), NSRange(location: 4, length: 0))
+        XCTAssertEqual(controller.textView.selectedRange(), NSRange(location: 3, length: 0))
     }
 
     /// In the middle of a sentence, three backticks are not a block: the
@@ -151,7 +151,7 @@ final class TypingRegressionTests: XCTestCase {
         let edit = TypingBehaviour.codeFenceAfterTyping("`", in: "`````", caret: 3)
         XCTAssertEqual(edit?.range, NSRange(location: 0, length: 5))
         XCTAssertEqual(edit?.replacement, "```\n\n```")
-        XCTAssertEqual(edit?.caret, 4)
+        XCTAssertEqual(edit?.caret, 3)
     }
 
     // The complete dead-key gesture is not replayed here: `setMarkedText`

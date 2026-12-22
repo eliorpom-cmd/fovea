@@ -75,6 +75,31 @@ enum LinkDefinitions {
         return spans
     }
 
+    /// Does every `]:` of the document belong to one of these definitions?
+    /// Code, HTML and footnotes aside, where it means something else.
+    static func areAllKnown(in text: NSString, spans: [SyntaxSpan], definitions: [String]) -> Bool {
+        let labels = definitions.map { $0.prefix { $0 != "]" }.lowercased() }
+        guard Set(labels).count == labels.count else { return false }
+        let known = spans.compactMap { span -> NSRange? in
+            switch span.kind {
+            case .linkDefinition, .codeBlock, .inlineCode, .htmlBlock, .frontMatter, .footnoteDefinition: span.range
+            default: nil
+            }
+        }
+        // Text glued under a definition can be its title, or undo it.
+        for span in spans where span.kind == .linkDefinition && span.range.upperBound + 1 < text.length {
+            let next = text.character(at: span.range.upperBound + 1)
+            guard next == 10 || next == 91 else { return false }
+        }
+        var searched = NSRange(location: 0, length: text.length)
+        while true {
+            let found = text.range(of: "]:", options: .literal, range: searched)
+            guard found.location != NSNotFound else { return true }
+            guard known.contains(where: { NSLocationInRange(found.location, $0) }) else { return false }
+            searched = NSRange(location: found.upperBound, length: text.length - found.upperBound)
+        }
+    }
+
     /// `[label]:` and something after it, behind at most three spaces.
     /// `[^label]:` is a footnote.
     private static func isDefinition(_ utf16: [UInt16], _ line: NSRange) -> Bool {

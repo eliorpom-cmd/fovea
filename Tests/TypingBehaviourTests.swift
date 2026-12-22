@@ -101,15 +101,18 @@ final class TypingBehaviourTests: XCTestCase {
 
     func testTabIndentsAListItem() {
         let edit = TypingBehaviour.indent(in: "- item", selection: NSRange(location: 6, length: 0), outdent: false)
-        XCTAssertEqual(edit?.range, NSRange(location: 0, length: 0))
-        XCTAssertEqual(edit?.replacement, "  ")
+        XCTAssertEqual(applied(edit, to: "- item"), "  - item")
         XCTAssertEqual(edit?.caret, 8)
     }
 
     func testShiftTabOutdents() {
         let edit = TypingBehaviour.indent(in: "  - item", selection: NSRange(location: 8, length: 0), outdent: true)
-        XCTAssertEqual(edit?.range, NSRange(location: 0, length: 2))
-        XCTAssertEqual(edit?.replacement, "")
+        XCTAssertEqual(applied(edit, to: "  - item"), "- item")
+        XCTAssertEqual(edit?.caret, 6)
+    }
+
+    private func applied(_ edit: TypingBehaviour.Edit?, to text: String) -> String? {
+        edit.map { (text as NSString).replacingCharacters(in: $0.range, with: $0.replacement) }
     }
 
     func testShiftTabAtTheLeftMarginDoesNothing() {

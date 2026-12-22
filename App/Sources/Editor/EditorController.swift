@@ -21,12 +21,20 @@ final class EditorController: NSObject {
     /// knows which block to re-parse. See `PendingEdit`.
     private var pendingEdit: PendingEdit?
     /// The `[ref]: https://…` lines, which a fragment is parsed with.
-    private var linkDefinitions = ""
+    private var linkDefinitions: [String] = []
+    /// Is `linkDefinitions` all there is to know about them? Not when one is
+    /// written inside a list or a quote, or carries on over the next line,
+    /// nor when two share a name. The whole document is parsed then.
+    private var knowsEveryDefinition = true
+    /// The state of the images at the last render. See `refreshImages`.
+    private var imageGeneration = ImageStore.shared.generation
 
     var typography: EditorTypography {
         didSet {
-            rerenderEverything()
-            applyColumnLayout()
+            keepingReadingPosition {
+                rerenderEverything()
+                applyColumnLayout()
+            }
         }
     }
 
@@ -43,8 +51,9 @@ final class EditorController: NSObject {
     /// Source mode (§4.2): the same buffer, without the styling layer.
     private(set) var isSourceMode = false
 
-    /// Called after every text modification, so the document knows it is dirty.
-    var onTextChanged: (() -> Void)?
+    /// Called after every text modification, so the document knows it is
+    /// dirty. The parameter says whether an undo or a redo made it.
+    var onTextChanged: ((Bool) -> Void)?
 
     // MARK: - Setup
 
@@ -105,7 +114,8 @@ final class EditorController: NSObject {
                                                           insideCode: isInsideCode(at: max(0, caret - 1))))
         }
         textView.handlesNewline = { [weak self] in
-            guard let self else { return false }
+            // In code, a dash is a dash.
+            guard let self, !isInsideLiteralBlock(at: textView.selectedRange()) else { return false }
             return apply(TypingBehaviour.newline(in: text, selection: textView.selectedRange()))
         }
         textView.handlesIndent = { [weak self] outdent in
@@ -113,9 +123,15 @@ final class EditorController: NSObject {
             // Escaping a format comes before everything else: it is the gesture
             // that closes the loop opened by the auto-pairs.
             if !outdent, escapeFormat() { return true }
+            guard !isInsideLiteralBlock(at: textView.selectedRange()) else { return false }
             return apply(TypingBehaviour.indent(in: text, selection: textView.selectedRange(), outdent: outdent))
         }
 
+        textView.handlesPasteAsPlainText = { [weak self] in
+            guard let self else { return false }
+            return isSourceMode || isInsideCode(at: textView.selectedRange().location)
+                || isInsideLiteralBlock(at: textView.selectedRange())
+        }
         textView.handlesTaskToggle = { [weak self] content in
             self?.toggleTask(atContent: content) ?? false
         }
@@ -131,6 +147,13 @@ final class EditorController: NSObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsChanged),
             name: AppSettings.didChange, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(windowCameBack(_:)),
+            name: NSWindow.didBecomeKeyNotification, object: nil)
+        for name in [Notification.Name.NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange] {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(undoManagerDidFinish(_:)), name: name, object: nil)
+        }
     }
 
     // MARK: - Content
@@ -198,9 +221,8 @@ final class EditorController: NSObject {
             .sorted { $0.range.location < $1.range.location }
         spanIndex = SpanIndex(spans)
         let text = textView.string as NSString
-        linkDefinitions = spans.filter { $0.kind == .linkDefinition }
-            .map { text.substring(with: $0.range) }
-            .joined(separator: "\n")
+        linkDefinitions = spans.filter { $0.kind == .linkDefinition }.map { text.substring(with: $0.range) }
+        knowsEveryDefinition = LinkDefinitions.areAllKnown(in: text, spans: spans, definitions: linkDefinitions)
     }
 
     /// Re-parses **only the touched block**, and falls back to the whole document
@@ -237,14 +259,25 @@ final class EditorController: NSObject {
                                                  extents: extents),
               // A definition gives their address to links anywhere in the
               // document: writing or erasing one concerns them all.
-              !definitions.contains(where: { Self.touches($0, editedRange) }) else {
+              !definitions.contains(where: { Self.touches($0, editedRange) }),
+              storage.mutableString.range(of: "]:", options: .literal,
+                                          range: storage.mutableString.lineRange(for: editedRange))
+                  .location == NSNotFound else {
             reparse()
             return whole
         }
 
         let fragment = storage.mutableString.substring(with: scope)
-        let fresh = MarkdownParser.parse(fragment, offsetBy: scope.location, definitions: linkDefinitions)
-        guard !changesWhatFollows(fresh, in: scope, of: storage, known: literal) else {
+        let fresh = MarkdownParser.parse(fragment, offsetBy: scope.location,
+                                         definitions: linkDefinitions.joined(separator: "\n\n"))
+        // Nor can one that the edit turned into ordinary text, by gluing it to
+        // the paragraph above.
+        let stillThere = definitions.allSatisfy { definition in
+            NSIntersectionRange(definition, scope).length == 0
+                || fresh.contains { $0.kind == .linkDefinition && $0.range == definition }
+        }
+        guard stillThere, knowsEveryDefinition,
+              !changesWhatFollows(fresh, in: scope, of: storage, known: literal) else {
             reparse()
             return whole
         }
@@ -303,14 +336,14 @@ final class EditorController: NSObject {
     /// The width at the last render, to know when tables need to be repositioned.
     private var lastRenderedColumnWidth: CGFloat = 0
 
-    /// Repositions **only the tables**, at the current width.
+    /// Repositions **only the tables and images**, at the current width.
     ///
     /// A grid doesn't hold together through a constraint: it holds together
     /// through the kerning applied to its hidden `|` characters, which is to say
     /// through attributes frozen in the buffer. Changing the container's width
     /// therefore does not reposition it, and after a window resize the table used
     /// to keep the old width's geometry until the next keystroke that touched it.
-    private func rerenderTables() {
+    private func rerenderBoundedBlocks() {
         guard !isSourceMode, let storage = textView.textStorage, !spans.isEmpty else { return }
         // An image is bounded to the column too: its reserved height follows.
         let text = storage.mutableString
@@ -341,7 +374,7 @@ final class EditorController: NSObject {
         // "Touch", boundaries included, rather than "intersect": an edit range
         // can be **empty** — deleting the document's last character leaves
         // one — and an empty intersection would then discard every construct.
-        let touching = spans.enumerated().filter { Self.touches($0.element.layoutRange, range) }
+        let touching = spans.enumerated().filter { Self.isAffected($0.element.layoutRange, by: range) }
         renderer.render(storage,
                         spans: touching.map(\.element),
                         revealed: Set(touching.indices.filter { revealed.contains(touching[$0].offset) }),
@@ -387,6 +420,18 @@ final class EditorController: NSObject {
     /// another as soon as it is inside it or at its edge.
     static func touches(_ a: NSRange, _ b: NSRange) -> Bool {
         a.location <= b.upperBound && b.location <= a.upperBound
+    }
+
+    /// Does rendering this scope concern this block?
+    ///
+    /// Touching isn't enough: a block that starts right where the scope stops
+    /// is not in it, and must be left alone. Rendered without the words it
+    /// holds, the table below the paragraph being typed in lost the layout of
+    /// its cells. Only an empty scope — what deleting the last character of
+    /// the document leaves — has nothing but its edges.
+    static func isAffected(_ block: NSRange, by scope: NSRange) -> Bool {
+        guard scope.length > 0, block.length > 0 else { return touches(block, scope) }
+        return NSIntersectionRange(block, scope).length > 0
     }
 
     /// The safety net (§4.2): the text as it is in the file, in a fixed-pitch
@@ -559,16 +604,88 @@ final class EditorController: NSObject {
         let margin = min(Theme.Space.s24, available / 8)
         let column = max(1, min(typography.columnWidth, available - margin * 2))
         let inset = max(0, (available - column) / 2)
-        textView.textContainerInset = NSSize(width: inset, height: Theme.Space.s64)
-        container.size = NSSize(width: column, height: .greatestFiniteMagnitude)
-        container.widthTracksTextView = false
+        let relayout = { [self] in
+            textView.textContainerInset = NSSize(width: inset, height: Theme.Space.s64)
+            container.size = NSSize(width: column, height: .greatestFiniteMagnitude)
+            container.widthTracksTextView = false
+        }
 
-        // Tables don't follow on their own: see `rerenderTables()`. The cost
+        // Tables don't follow on their own: see `rerenderBoundedBlocks()`. The cost
         // is only paid when the width has actually changed — this method is
         // called on every layout pass.
-        guard abs(column - lastRenderedColumnWidth) > 0.5 else { return }
-        lastRenderedColumnWidth = column
-        rerenderTables()
+        guard abs(column - lastRenderedColumnWidth) > 0.5 else {
+            relayout()
+            return
+        }
+        keepingReadingPosition {
+            relayout()
+            lastRenderedColumnWidth = column
+            rerenderBoundedBlocks()
+        }
+    }
+
+    // MARK: - Reading position
+
+    /// The first character on screen.
+    var firstVisibleCharacter: Int {
+        let visible = scrollView.documentVisibleRect
+        return textView.characterIndexForInsertion(
+            at: NSPoint(x: visible.minX + textView.textContainerInset.width + 1, y: visible.minY + 1))
+    }
+
+    private var isKeepingPosition = false
+
+    /// Runs a change that wraps the lines differently, and leaves the same
+    /// text at the top of the window.
+    ///
+    /// The scroll position is a distance in points. Narrowing the window or
+    /// enlarging the font makes everything above longer, and the paragraph
+    /// being read went off the bottom of the screen.
+    private func keepingReadingPosition(_ change: () -> Void) {
+        let visible = scrollView.documentVisibleRect
+        // At the top, there is nothing above to push it.
+        guard !isKeepingPosition, visible.minY > Theme.Space.s64, visible.height > 1 else {
+            change()
+            return
+        }
+        isKeepingPosition = true
+        defer { isKeepingPosition = false }
+        let character = firstVisibleCharacter
+        let above = lineTop(of: character).map { visible.minY - $0 } ?? 0
+        change()
+        scroll(toCharacter: character, above: max(0, above))
+    }
+
+    private func lineTop(of character: Int) -> CGFloat? {
+        guard let layout = textView.textLayoutManager,
+              let content = textView.textContentStorage,
+              let location = content.location(content.documentRange.location, offsetBy: character),
+              let fragment = layout.textLayoutFragment(for: location) else { return nil }
+        let offset = layout.offsetInFragment(fragment, of: location)
+        let line = fragment.textLineFragments.last { $0.characterRange.location <= offset }
+        return fragment.layoutFragmentFrame.minY + (line?.typographicBounds.minY ?? 0) + textView.textContainerOrigin.y
+    }
+
+    /// Puts the line of this character at the top of the window.
+    @discardableResult
+    func scroll(toCharacter index: Int, above: CGFloat = 0) -> Bool {
+        let clip = scrollView.contentView
+        guard clip.bounds.height > 1, lineTop(of: index) != nil else { return false }
+
+        // **`scrollRangeToVisible` first, and it is not redundant.**
+        //
+        // Setting the origin by hand is what puts the line at the *top* of
+        // the viewport rather than merely on screen. But the origin is
+        // clamped against `textView.frame.height`, and with TextKit 2 that
+        // height is one screenful until the layout catches up: computing the
+        // clamp straight away landed a document reopened at its end about a
+        // third of the way down. Scrolling by range grows the frame first.
+        textView.scrollRangeToVisible(NSRange(location: index, length: 0))
+        guard let target = lineTop(of: index) else { return false }
+        let maximum = max(0, textView.frame.height - clip.bounds.height)
+        clip.setBoundsOrigin(NSPoint(x: clip.bounds.origin.x, y: min(max(0, target + above), maximum)))
+        scrollView.reflectScrolledClipView(clip)
+        return true
     }
 
     // MARK: - Commands
@@ -706,6 +823,24 @@ final class EditorController: NSObject {
             switch span.kind {
             case .inlineCode, .codeBlock:
                 return NSLocationInRange(location, span.range)
+            default:
+                return false
+            }
+        }
+    }
+
+    /// Is the selection in the **content** of a code block, of raw HTML or of
+    /// the metadata? The fence line itself doesn't count: `⏎` there enters
+    /// the block.
+    private func isInsideLiteralBlock(at selection: NSRange) -> Bool {
+        spanIndex.candidates(near: selection.location, line: currentLineRange()).contains { index in
+            guard index < spanIndex.spans.count else { return false }
+            let span = spanIndex.spans[index]
+            switch span.kind {
+            case .codeBlock, .htmlBlock, .frontMatter:
+                return selection.location >= span.content.location
+                    && selection.location <= span.content.upperBound
+                    && selection.location < span.range.upperBound
             default:
                 return false
             }
@@ -870,6 +1005,9 @@ final class EditorController: NSObject {
 
         let span = spans[index]
         guard span.range.upperBound <= storage.length else { return false }
+        if case .blockQuote = span.kind, apply(TypingBehaviour.joiningQuote(in: text, selection: selection)) {
+            return true
+        }
 
         // **A single edit, and it goes through `shouldChangeText`.**
         //
@@ -923,7 +1061,7 @@ final class EditorController: NSObject {
 
     // MARK: - Reactions
 
-    private func handleTextChange() {
+    private func handleTextChange(byUndoManager: Bool = false) {
         let length = textView.textStorage?.length ?? 0
         let edit = pendingEdit ?? PendingEdit(range: NSRange(location: 0, length: length), delta: 0)
         pendingEdit = nil
@@ -938,7 +1076,22 @@ final class EditorController: NSObject {
         render(in: scope)
         settleReveal(from: wasRevealed, outside: scope)
         // Only now: the parse finally matches the buffer.
-        onTextChanged?()
+        onTextChanged?(byUndoManager)
+    }
+
+    /// `⌘Z` and `⇧⌘Z` change the text without `textDidChange` ever being
+    /// sent. Nothing was parsed again then: bold, bullets and hidden markers
+    /// stayed at the positions they had before, over other words, until the
+    /// next key.
+    @objc private func undoManagerDidFinish(_ notification: Notification) {
+        guard let manager = notification.object as? UndoManager, manager === textView.undoManager else { return }
+        settlePendingEdit(byUndoManager: true)
+    }
+
+    private func settlePendingEdit(byUndoManager: Bool = false) {
+        // An accent being composed isn't text yet.
+        guard pendingEdit != nil, !textView.hasMarkedText() else { return }
+        handleTextChange(byUndoManager: byUndoManager)
     }
 
     /// The edited block has just been rendered with the right markers. The
@@ -962,6 +1115,19 @@ final class EditorController: NSObject {
         guard !changed.isEmpty else { return }
         applyReveal(of: changed, in: storage)
         rebuildDecorations(storage)
+    }
+
+    /// Images may have been added or replaced while another app was in front.
+    @objc private func windowCameBack(_ notification: Notification) {
+        guard notification.object as? NSWindow === textView.window, textView.window != nil else { return }
+        refreshImages()
+    }
+
+    func refreshImages() {
+        ImageStore.shared.refresh()
+        guard imageGeneration != ImageStore.shared.generation else { return }
+        imageGeneration = ImageStore.shared.generation
+        keepingReadingPosition { rerenderBoundedBlocks() }
     }
 
     @objc private func appearanceChanged() {
@@ -1028,6 +1194,9 @@ extension EditorController: NSTextStorageDelegate {
         MainActor.assumeIsolated {
             let edit = PendingEdit(range: editedRange, delta: delta)
             pendingEdit = pendingEdit?.followed(by: edit) ?? edit
+            // Whoever made the change, it is rendered: this does nothing when
+            // `textDidChange` has already been sent by then.
+            Task { @MainActor [weak self] in self?.settlePendingEdit() }
         }
     }
 }
@@ -1046,5 +1215,12 @@ struct PendingEdit: Equatable {
     func followed(by next: PendingEdit) -> PendingEdit {
         let before = IncrementalParse.shift(range, editedRange: next.range, delta: next.delta)
         return PendingEdit(range: NSUnionRange(before, next.range), delta: delta + next.delta)
+    }
+}
+
+private extension NSTextLayoutManager {
+    /// Where a location falls inside its fragment, in characters.
+    func offsetInFragment(_ fragment: NSTextLayoutFragment, of location: any NSTextLocation) -> Int {
+        offset(from: fragment.rangeInElement.location, to: location)
     }
 }

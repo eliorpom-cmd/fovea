@@ -58,10 +58,10 @@ struct MarkdownRenderer {
 
         for index in ordered {
             let span = spans[index]
-            // Bounds inclusive: see `EditorController.touches`. An empty edit
+            // Bounds inclusive: see `EditorController.isAffected`. An empty edit
             // scope intersects nothing, and the fallback that used to fix this
             // case reprocessed the entire document.
-            guard EditorController.touches(span.range, range) else { continue }
+            guard EditorController.isAffected(span.range, by: range) else { continue }
             applyContentStyle(storage, span: span, in: range)
         }
 
@@ -136,7 +136,7 @@ struct MarkdownRenderer {
         func flush() {
             defer { run.removeAll(keepingCapacity: true) }
             guard run.count >= 2 else { return }
-            for line in run where EditorController.touches(line, range) {
+            for line in run where EditorController.isAffected(line, by: range) {
                 storage.addAttribute(.font, value: typography.codeBlock, range: line)
             }
         }

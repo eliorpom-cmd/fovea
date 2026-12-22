@@ -37,6 +37,10 @@ final class ImageStore {
     }
 
     private var cache: [URL: Entry] = [:]
+    /// When each file was last modified, `nil` for one that wasn't there.
+    private var dates: [URL: Date?] = [:]
+    /// Moves on every time an image known here has changed on disk.
+    private(set) var generation = 0
 
     /// Maximum size loaded into memory. Beyond it, the image is refused
     /// rather than letting the app balloon by several hundred megabytes for a
@@ -84,6 +88,7 @@ final class ImageStore {
             entry = .missing
         }
         cache[url] = entry
+        dates[url] = Self.modificationDate(of: url)
         return entry
     }
 
@@ -115,13 +120,35 @@ final class ImageStore {
         return CGImageSourceGetCount(source) > 1
     }
 
+    private static func modificationDate(of url: URL) -> Date? {
+        // `URL` keeps the values it has read; a fresh one asks the disk.
+        try? URL(fileURLWithPath: url.path).resourceValues(forKeys: [.contentModificationDateKey])
+            .contentModificationDate
+    }
+
+    /// Forgets the images that have changed on disk since they were read.
+    ///
+    /// "Image not found", the file put in its place, and the frame stayed
+    /// there until the window was closed. The check costs one date per image,
+    /// and is made when coming back to a window: that is when a file has just
+    /// been saved elsewhere.
+    func refresh() {
+        let changed = dates.filter { $0.value != Self.modificationDate(of: $0.key) }.map(\.key)
+        guard !changed.isEmpty else { return }
+        for url in changed {
+            cache[url] = nil
+            dates[url] = nil
+        }
+        generation += 1
+    }
+
     /// Forgets what has been loaded.
     ///
-    /// Called when the document is saved elsewhere, or an image is replaced
-    /// on disk: without this, the old version would stay on screen until the
-    /// window closes.
+    /// Called when the document is saved elsewhere: its images then resolve to
+    /// other files.
     func invalidate() {
         cache.removeAll(keepingCapacity: true)
+        dates.removeAll(keepingCapacity: true)
     }
 
     // MARK: - Scaling

@@ -61,6 +61,8 @@ final class EditorTextView: NSTextView {
 
     /// Callbacks into `EditorController` for keys whose behavior depends on
     /// markdown. Each one returns `true` if it took over.
+    /// Must a paste keep its text exactly as it is?
+    var handlesPasteAsPlainText: (() -> Bool)?
     var handlesNewline: (() -> Bool)?
     var handlesIndent: ((_ outdent: Bool) -> Bool)?
 
@@ -521,16 +523,36 @@ final class EditorTextView: NSTextView {
     /// anything in exchange. So it's intercepted, and markdown is inserted
     /// instead.
     override func paste(_ sender: Any?) {
-        if let markdown = PasteConversion.markdown(from: .general) {
-            insertText(markdown, replacementRange: selectedRange())
+        // Code is literal: a link pasted into it is its text.
+        if handlesPasteAsPlainText?() != true,
+           let markdown = PasteConversion.markdown(from: .general) {
+            insertPasted(markdown)
             return
         }
-        super.pasteAsPlainText(sender)
+        pastePlainText(sender)
     }
 
     /// `⌘⇧V` always pastes as plain text, with no conversion at all (§2.5).
     @objc func pastePlainText(_ sender: Any?) {
-        super.pasteAsPlainText(sender)
+        guard let plain = NSPasteboard.general.string(forType: .string) else {
+            super.pasteAsPlainText(sender)
+            return
+        }
+        insertPasted(plain)
+    }
+
+    /// Straight into the text, without going through the typed-character
+    /// path: a pasted `*` isn't the start of a bold.
+    ///
+    /// The buffer only knows `\n` (§5). Windows line endings pasted as they
+    /// were left an invisible character at the end of every line, which the
+    /// file then mixed with its own.
+    func insertPasted(_ string: String) {
+        let text = string.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        breakUndoCoalescing()
+        super.insertText(text, replacementRange: selectedRange())
+        breakUndoCoalescing()
     }
 
     // MARK: - Links

@@ -13,6 +13,10 @@ final class MarkdownDocument: NSDocument {
     /// The text, as LF in memory. This is the sole source of truth (§3.1).
     private(set) var text: String = ""
 
+    /// The text as the file has it, to recognise it when an undo comes back
+    /// to it.
+    private var savedText = ""
+
     /// The line-ending style found on open, restored as-is on save.
     private var lineEnding: TextFile.LineEnding = .default
 
@@ -51,6 +55,7 @@ final class MarkdownDocument: NSDocument {
         let contents = try TextFile.read(data)
         MainActor.assumeIsolated {
             text = contents.text
+            savedText = contents.text
             lineEnding = contents.lineEnding
             sourceEncoding = contents.sourceEncoding
             editor?.setText(text)
@@ -62,9 +67,53 @@ final class MarkdownDocument: NSDocument {
             // The editor's buffer is authoritative when it exists: it's
             // what the user sees, and `text` only catches up with it at
             // save time.
-            if let editor { text = editor.text }
+            if let editor {
+                text = editor.text
+                // What gets typed next is a change of its own. Merged with
+                // the typing from before the save, it would leave the
+                // document looking saved.
+                editor.textView.breakUndoCoalescing()
+            }
             return TextFile.write(text: text, lineEnding: lineEnding)
         }
+    }
+
+    /// Called by AppKit once a save has succeeded.
+    override func updateChangeCount(withToken changeCountToken: Any,
+                                    for saveOperation: NSDocument.SaveOperationType) {
+        super.updateChangeCount(withToken: changeCountToken, for: saveOperation)
+        // An export writes another file: this one is still behind.
+        if saveOperation != .saveToOperation { savedText = text }
+    }
+
+    // MARK: - Edited or not
+
+    /// `updateChangeCount` is what lights up the close button's dot and
+    /// triggers autosave.
+    ///
+    /// Every change used to count as one more, undoing included: a document
+    /// typed in and then undone all the way back stayed "edited" for good.
+    /// So an undo that comes back to the file's own text says so.
+    private func textChanged(byUndoManager: Bool) {
+        countChange()
+        guard byUndoManager else { return }
+        // Once the undo is over: AppKit does some counting of its own at the
+        // end, and takes one away.
+        Task { @MainActor [weak self] in
+            guard let self, let editor else { return }
+            if editor.text == savedText {
+                updateChangeCount(.changeCleared)
+            } else {
+                countChange()
+            }
+        }
+    }
+
+    /// The count can be below zero, after undoing past a save: one more would
+    /// make it zero, which reads as "nothing to save".
+    private func countChange() {
+        updateChangeCount(.changeDone)
+        if !isDocumentEdited { updateChangeCount(.changeDone) }
     }
 
     // MARK: - Printing
@@ -96,10 +145,8 @@ final class MarkdownDocument: NSDocument {
                                                        encoding: sourceEncoding,
                                                        isWritable: isWritable))
 
-        controller.editor.onTextChanged = { [weak self] in
-            // `updateChangeCount` is what lights up the close button's dot
-            // and triggers autosave.
-            self?.updateChangeCount(.changeDone)
+        controller.editor.onTextChanged = { [weak self] byUndoManager in
+            self?.textChanged(byUndoManager: byUndoManager)
         }
 
         // Where this file was last read. It goes here rather than in the
